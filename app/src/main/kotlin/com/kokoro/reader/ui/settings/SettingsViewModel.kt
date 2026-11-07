@@ -1,0 +1,58 @@
+package com.kokoro.reader.ui.settings
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.kokoro.reader.data.cache.AudioCacheManager
+import com.kokoro.reader.data.preferences.ReaderPreferences
+import com.kokoro.reader.data.preferences.ReaderSettings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class SettingsViewModel(
+    private val preferences: ReaderPreferences,
+    private val cacheManager: AudioCacheManager
+) : ViewModel() {
+
+    val settings: StateFlow<ReaderSettings> = preferences.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = ReaderSettings()
+    )
+
+    private val _cacheSizeFormatted = MutableStateFlow("0.0 MB")
+    val cacheSizeFormatted: StateFlow<String> = _cacheSizeFormatted.asStateFlow()
+
+    init {
+        refreshCacheSize()
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            _cacheSizeFormatted.value = cacheManager.getCacheSizeFormatted()
+        }
+    }
+
+    fun updateThemeMode(theme: String) = viewModelScope.launch { preferences.updateThemeMode(theme) }
+    fun updateFontSize(sizeSp: Float) = viewModelScope.launch { preferences.updateFontSize(sizeSp) }
+    fun updateLineSpacing(mult: Float) = viewModelScope.launch { preferences.updateLineSpacing(mult) }
+    fun updateHorizontalPadding(dp: Int) = viewModelScope.launch { preferences.updateHorizontalPadding(dp) }
+    fun updateHighlightColor(colorName: String) = viewModelScope.launch { preferences.updateHighlightColor(colorName) }
+    fun updateHighlightMode(mode: String) = viewModelScope.launch { preferences.updateHighlightMode(mode) }
+    fun updateAutoScroll(enabled: Boolean) = viewModelScope.launch { preferences.updateAutoScroll(enabled) }
+    fun updateDefaultVoice(voiceId: String) = viewModelScope.launch { preferences.updateDefaultVoice(voiceId) }
+    fun updateDefaultSpeed(speed: Float) = viewModelScope.launch { preferences.updateDefaultSpeed(speed) }
+    fun updateMaxCacheSizeMb(mb: Int) = viewModelScope.launch { preferences.updateMaxCacheSizeMb(mb) }
+    fun updateInferenceThreads(threads: Int) = viewModelScope.launch { preferences.updateInferenceThreads(threads) }
+
+    fun clearAllAudioCache(onCleared: () -> Unit) {
+        viewModelScope.launch {
+            cacheManager.clearAllCache()
+            refreshCacheSize()
+            onCleared()
+        }
+    }
+}

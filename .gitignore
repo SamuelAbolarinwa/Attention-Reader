@@ -1,0 +1,29 @@
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+*/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Model files & audio cache
+*.onnx
+*.bin
+*.part
+model_cache/
+audio_cache/
+*.pcm
+*.wav
+
+# Secrets & signing
+*.jks
+*.keystore
+secrets.properties
+
+# OS & Temp
+*.tmp
+*.log

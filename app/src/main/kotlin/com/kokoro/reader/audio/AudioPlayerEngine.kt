@@ -1,0 +1,309 @@
+package com.kokoro.reader.audio
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.PlaybackParams
+import android.os.Build
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class AudioPlayerEngine(private val context: Context) {
+
+    companion object {
+        private const val TAG = "AudioPlayerEngine"
+        const val SAMPLE_RATE = 24000
+    }
+
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var audioTrack: AudioTrack? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val _playbackState = MutableStateFlow<AudioPlaybackState>(AudioPlaybackState.Idle)
+    val playbackState: StateFlow<AudioPlaybackState> = _playbackState.asStateFlow()
+
+    private val _currentPositionMs = MutableStateFlow(0L)
+    val currentPositionMs: StateFlow<Long> = _currentPositionMs.asStateFlow()
+
+    @Volatile
+    private var playbackSpeed: Float = 1.0f
+    @Volatile
+    private var currentSegmentIndex: Int = -1
+    @Volatile
+    private var currentSegmentDurationMs: Long = 0L
+
+    private var positionTrackingJob: Job? = null
+    private val scope = CoroutineScope(Dispatchers.Main + Job())
+
+    var onSegmentCompleted: (() -> Unit)? = null
+
+    private var isNoisyReceiverRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                pause()
+            }
+        }
+    }
+
+    init {
+        registerNoisyReceiver()
+    }
+
+    private fun registerNoisyReceiver() {
+        if (!isNoisyReceiverRegistered) {
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            context.registerReceiver(noisyReceiver, filter)
+            isNoisyReceiverRegistered = true
+        }
+    }
+
+    fun unregisterNoisyReceiver() {
+        if (isNoisyReceiverRegistered) {
+            try {
+                context.unregisterReceiver(noisyReceiver)
+            } catch (_: Exception) {}
+            isNoisyReceiverRegistered = false
+        }
+    }
+
+    fun playPcmChunk(
+        pcm16Bytes: ByteArray,
+        segmentIndex: Int,
+        durationMs: Long,
+        startOffsetMs: Long = 0L
+    ) {
+        if (!requestAudioFocus()) {
+            _playbackState.value = AudioPlaybackState.Error("Could not gain audio focus.")
+            return
+        }
+
+        stopCurrentTrack()
+
+        currentSegmentIndex = segmentIndex
+        currentSegmentDurationMs = durationMs
+
+        try {
+            val minBufferSize = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                android.media.AudioFormat.CHANNEL_OUT_MONO,
+                android.media.AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferSize = maxOf(minBufferSize, pcm16Bytes.size)
+
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val audioFormat = android.media.AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+
+            audioTrack = AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            // Write PCM audio data into buffer
+            val writeResult = audioTrack!!.write(pcm16Bytes, 0, pcm16Bytes.size)
+            if (writeResult < 0) {
+                _playbackState.value = AudioPlaybackState.Error("AudioTrack write error: $writeResult")
+                return
+            }
+
+            // Apply pitch-preserving speed
+            setSpeedInternal(playbackSpeed)
+
+            // Seek within chunk if offset requested
+            if (startOffsetMs > 0) {
+                val startFrame = ((startOffsetMs / 1000.0) * SAMPLE_RATE).toInt()
+                audioTrack!!.playbackHeadPosition = startFrame.coerceIn(0, pcm16Bytes.size / 2)
+            }
+
+            audioTrack!!.play()
+            _playbackState.value = AudioPlaybackState.Playing(segmentIndex, startOffsetMs, durationMs)
+
+            startPositionTracking(pcm16Bytes.size / 2)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start AudioTrack playback", e)
+            _playbackState.value = AudioPlaybackState.Error("Audio playback error: ${e.message}")
+        }
+    }
+
+    private fun startPositionTracking(totalFrames: Int) {
+        positionTrackingJob?.cancel()
+        positionTrackingJob = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                val track = audioTrack ?: break
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    val framePos = track.playbackHeadPosition
+                    val posMs = ((framePos.toDouble() / SAMPLE_RATE) * 1000).toLong()
+                    _currentPositionMs.value = posMs
+                    _playbackState.value = AudioPlaybackState.Playing(
+                        segmentIndex = currentSegmentIndex,
+                        positionMs = posMs,
+                        totalDurationMs = currentSegmentDurationMs
+                    )
+
+                    if (framePos >= totalFrames) {
+                        withContext(Dispatchers.Main) {
+                            onSegmentCompleted?.invoke()
+                        }
+                        break
+                    }
+                }
+                delay(30) // ~33fps position updates for silky smooth highlighting
+            }
+        }
+    }
+
+    fun pause() {
+        val track = audioTrack
+        if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+            track.pause()
+            positionTrackingJob?.cancel()
+            _playbackState.value = AudioPlaybackState.Paused(
+                segmentIndex = currentSegmentIndex,
+                positionMs = _currentPositionMs.value,
+                totalDurationMs = currentSegmentDurationMs
+            )
+        }
+    }
+
+    fun resume() {
+        val track = audioTrack
+        if (track != null && track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+            if (requestAudioFocus()) {
+                track.play()
+                val totalFrames = track.bufferSizeInFrames
+                startPositionTracking(totalFrames)
+                _playbackState.value = AudioPlaybackState.Playing(
+                    segmentIndex = currentSegmentIndex,
+                    positionMs = _currentPositionMs.value,
+                    totalDurationMs = currentSegmentDurationMs
+                )
+            }
+        }
+    }
+
+    fun stop() {
+        stopCurrentTrack()
+        abandonAudioFocus()
+        _playbackState.value = AudioPlaybackState.Stopped
+        _currentPositionMs.value = 0L
+    }
+
+    fun setSpeed(speed: Float) {
+        playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+        setSpeedInternal(playbackSpeed)
+    }
+
+    private fun setSpeedInternal(speed: Float) {
+        val track = audioTrack ?: return
+        try {
+            val params = PlaybackParams()
+            params.speed = speed
+            params.pitch = 1.0f // Maintain natural pitch without chipmunk distortion
+            track.playbackParams = params
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not set playback speed: ${e.message}")
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val track = audioTrack ?: return
+        val targetFrame = ((positionMs / 1000.0) * SAMPLE_RATE).toInt()
+        val totalFrames = track.bufferSizeInFrames
+        val clampedFrame = targetFrame.coerceIn(0, totalFrames)
+        try {
+            track.playbackHeadPosition = clampedFrame
+            _currentPositionMs.value = positionMs
+        } catch (e: Exception) {
+            Log.w(TAG, "Seek error: ${e.message}")
+        }
+    }
+
+    private fun stopCurrentTrack() {
+        positionTrackingJob?.cancel()
+        positionTrackingJob = null
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+        } catch (_: Exception) {}
+        audioTrack = null
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener { focusChange ->
+                    handleAudioFocusChange(focusChange)
+                }
+                .build()
+            audioFocusRequest = focusRequest
+            audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                { handleAudioFocusChange(it) },
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            audioFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus { }
+        }
+    }
+
+    private fun handleAudioFocusChange(focusChange: Int) {
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                pause()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                audioTrack?.setVolume(0.3f)
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                audioTrack?.setVolume(1.0f)
+            }
+        }
+    }
+
+    fun release() {
+        stop()
+        unregisterNoisyReceiver()
+    }
+}

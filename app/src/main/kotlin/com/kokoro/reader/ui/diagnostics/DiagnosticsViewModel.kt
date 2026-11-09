@@ -47,3 +47,4 @@ class DiagnosticsViewModel(private val context: Context) : ViewModel() {
         _uiState.value = DiagnosticsUiState()
     }
 }
+

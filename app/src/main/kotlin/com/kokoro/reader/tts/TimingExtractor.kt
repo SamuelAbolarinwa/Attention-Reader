@@ -71,3 +71,4 @@ object TimingExtractor {
         return if (currentPlaybackMs >= timings.last().endMs) timings.lastIndex else 0
     }
 }
+

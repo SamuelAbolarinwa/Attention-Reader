@@ -1,10 +1,11 @@
 package com.kokoro.reader.document
 
-import android.util.Xml
-import org.xmlpull.v1.XmlPullParser
+import org.xml.sax.Attributes
+import org.xml.sax.helpers.DefaultHandler
 import java.io.InputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.SAXParserFactory
 
 object DocxExtractor {
 
@@ -26,7 +27,6 @@ object DocxExtractor {
         var totalBytesRead = 0L
         var entriesCount = 0
         val zipIn = ZipInputStream(inputStream)
-        var documentXmlStream: InputStream? = null
 
         var entry: ZipEntry? = zipIn.nextEntry
         while (entry != null) {
@@ -46,91 +46,78 @@ object DocxExtractor {
     }
 
     private fun parseDocumentXml(stream: InputStream): String {
-        val parser: XmlPullParser = Xml.newPullParser()
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
-        // Disable external entities to prevent XXE attacks
+        val factory = SAXParserFactory.newInstance()
+        factory.isNamespaceAware = true
         try {
-            parser.setFeature("http://xmlpull.org/v1/doc/features.html#process-docdecl", false)
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false)
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
         } catch (_: Exception) {}
 
-        parser.setInput(stream, "UTF-8")
-
+        val parser = factory.newSAXParser()
         val sb = StringBuilder()
-        var eventType = parser.eventType
         var inText = false
-        var inParagraph = false
         var inHeading = false
-        var inTableCell = false
         val currentParagraph = StringBuilder()
-
         var totalBytesExtracted = 0L
 
-        while (eventType != XmlPullParser.END_DOCUMENT) {
-            when (eventType) {
-                XmlPullParser.START_TAG -> {
-                    val name = parser.name
-                    when (name) {
-                        "p" -> {
-                            inParagraph = true
-                            currentParagraph.clear()
-                        }
-                        "pStyle" -> {
-                            val styleVal = parser.getAttributeValue(null, "val") ?: ""
-                            if (styleVal.contains("Heading", ignoreCase = true) || styleVal.contains("Title", ignoreCase = true)) {
-                                inHeading = true
-                            }
-                        }
-                        "tc" -> {
-                            inTableCell = true
-                        }
-                        "t" -> {
-                            inText = true
-                        }
-                        "br", "cr" -> {
-                            currentParagraph.append("\n")
-                        }
-                        "tab" -> {
-                            currentParagraph.append("\t")
+        val handler = object : DefaultHandler() {
+            override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                val tag = (if (!localName.isNullOrEmpty()) localName else qName) ?: ""
+                when (tag) {
+                    "p" -> {
+                        currentParagraph.clear()
+                    }
+                    "pStyle" -> {
+                        val styleVal = attributes?.getValue("w:val") ?: attributes?.getValue("val") ?: ""
+                        if (styleVal.contains("Heading", ignoreCase = true) || styleVal.contains("Title", ignoreCase = true)) {
+                            inHeading = true
                         }
                     }
-                }
-                XmlPullParser.TEXT -> {
-                    if (inText) {
-                        val text = parser.text
-                        currentParagraph.append(text)
-                        totalBytesExtracted += text.length * 2
-                        if (totalBytesExtracted > MAX_UNCOMPRESSED_BYTES) {
-                            throw DocxExtractionException("DOCX file content exceeds maximum allowed size (50MB)")
-                        }
+                    "t" -> {
+                        inText = true
                     }
-                }
-                XmlPullParser.END_TAG -> {
-                    val name = parser.name
-                    when (name) {
-                        "t" -> inText = false
-                        "tc" -> {
-                            inTableCell = false
-                            currentParagraph.append(" | ")
-                        }
-                        "p" -> {
-                            inParagraph = false
-                            val paragraphText = currentParagraph.toString().trim()
-                            if (paragraphText.isNotEmpty()) {
-                                if (inHeading) {
-                                    sb.append("\n\n").append(paragraphText).append("\n\n")
-                                    inHeading = false
-                                } else {
-                                    sb.append(paragraphText).append("\n\n")
-                                }
-                            }
-                            currentParagraph.clear()
-                        }
+                    "br", "cr" -> {
+                        currentParagraph.append("\n")
+                    }
+                    "tab" -> {
+                        currentParagraph.append("\t")
                     }
                 }
             }
-            eventType = parser.next()
+
+            override fun characters(ch: CharArray, start: Int, length: Int) {
+                if (inText) {
+                    currentParagraph.append(ch, start, length)
+                    totalBytesExtracted += length * 2L
+                    if (totalBytesExtracted > MAX_UNCOMPRESSED_BYTES) {
+                        throw DocxExtractionException("DOCX file content exceeds maximum allowed size (50MB)")
+                    }
+                }
+            }
+
+            override fun endElement(uri: String?, localName: String?, qName: String?) {
+                val tag = (if (!localName.isNullOrEmpty()) localName else qName) ?: ""
+                when (tag) {
+                    "t" -> inText = false
+                    "tc" -> currentParagraph.append(" | ")
+                    "p" -> {
+                        val paragraphText = currentParagraph.toString().trim()
+                        if (paragraphText.isNotEmpty()) {
+                            if (inHeading) {
+                                sb.append("\n\n").append(paragraphText).append("\n\n")
+                                inHeading = false
+                            } else {
+                                sb.append(paragraphText).append("\n\n")
+                            }
+                        }
+                        currentParagraph.clear()
+                    }
+                }
+            }
         }
 
+        parser.parse(stream, handler)
         return sb.toString().trim()
     }
 }

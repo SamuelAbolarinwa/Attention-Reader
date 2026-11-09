@@ -20,18 +20,28 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+            distribution: 'temurin'
+            java-version: '21'
+            cache: 'gradle'
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x ./gradlew
+
+      - name: Ensure Native AAR Dependencies
+        run: |
+          mkdir -p app/libs
+          if [ ! -f "app/libs/sherpa-onnx-2.0.1.aar" ]; then
+            curl -L --retry 3 -o "app/libs/sherpa-onnx-2.0.1.aar" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar"
+          fi
+          if [ ! -f "app/libs/pdfbox-android-2.0.27.0.aar" ]; then
+            curl -L --retry 3 -o "app/libs/pdfbox-android-2.0.27.0.aar" "https://repo1.maven.org/maven2/com/tom-roush/pdfbox-android/2.0.27.0/pdfbox-android-2.0.27.0.aar"
+          fi
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
@@ -46,3 +56,4 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 14
           if-no-files-found: error
+

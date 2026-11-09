@@ -112,3 +112,4 @@ class ReaderPreferences(private val context: Context) {
         context.dataStore.edit { it[Keys.INFERENCE_THREADS] = threads }
     }
 }
+

@@ -7,14 +7,12 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.session.MediaSession
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
-import android.support.v4.media.session.MediaSessionCompat
-import android.support.v4.media.session.PlaybackStateCompat
 import androidx.core.app.NotificationCompat
 import com.kokoro.reader.MainActivity
-import com.kokoro.reader.R
 
 class KokoroPlaybackService : Service() {
 
@@ -30,7 +28,7 @@ class KokoroPlaybackService : Service() {
     }
 
     private val binder = LocalBinder()
-    private var mediaSession: MediaSessionCompat? = null
+    private var mediaSession: MediaSession? = null
     var progressiveQueue: AudioProgressiveQueue? = null
 
     inner class LocalBinder : Binder() {
@@ -59,8 +57,8 @@ class KokoroPlaybackService : Service() {
     }
 
     private fun initMediaSession() {
-        mediaSession = MediaSessionCompat(this, "KokoroMediaSession").apply {
-            setCallback(object : MediaSessionCompat.Callback() {
+        mediaSession = MediaSession(this, "KokoroMediaSession").apply {
+            setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
                     progressiveQueue?.resume()
                     updateNotification(isPlaying = true)
@@ -87,7 +85,7 @@ class KokoroPlaybackService : Service() {
 
                 override fun onStop() {
                     progressiveQueue?.stop()
-                    stopForeground(true)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
             })
@@ -109,7 +107,7 @@ class KokoroPlaybackService : Service() {
             }
             ACTION_STOP -> {
                 progressiveQueue?.stop()
-                stopForeground(true)
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
@@ -161,11 +159,6 @@ class KokoroPlaybackService : Service() {
             .addAction(android.R.drawable.ic_media_previous, "Previous", prevPendingIntent)
             .addAction(playPauseAction)
             .addAction(android.R.drawable.ic_media_next, "Next", nextPendingIntent)
-            .setStyle(
-                androidx.media.app.NotificationCompat.MediaStyle()
-                    .setMediaSession(mediaSession?.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
-            )
             .setOngoing(isPlaying)
             .build()
     }

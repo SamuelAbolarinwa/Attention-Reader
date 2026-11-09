@@ -55,3 +55,4 @@ fun getWordHighlightColor(colorName: String): Color {
         else -> WordHighlightYellow
     }
 }
+

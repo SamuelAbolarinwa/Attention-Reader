@@ -104,3 +104,4 @@ object KokoroModelCatalog {
         return ALL_VARIANTS.find { it.id == id } ?: KOKORO_MULTI_LANG_V1
     }
 }
+

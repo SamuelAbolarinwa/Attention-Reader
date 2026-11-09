@@ -98,9 +98,10 @@ object TextNormalizer {
         return when {
             number == 0 -> "zero"
             number < 20 -> ONES[number]
-            number < 100 -> TENS[number / 10] + (if (number % 10 != 0) " " + ONES[number % 10] else "")
+            number < 100 -> TENS[number / 10] + (if (number % 10 != 0) "-" + ONES[number % 10] else "")
             number < 1000 -> ONES[number / 100] + " hundred" + (if (number % 100 != 0) " " + numberToWords(number % 100) else "")
             else -> number.toString()
         }
     }
 }
+

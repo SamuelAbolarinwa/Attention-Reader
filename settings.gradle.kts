@@ -1,35 +1,31 @@
 pluginManagement {
-  repositories {
-    google {
-      content {
-        includeGroupByRegex("androidx.*")
-        includeGroupByRegex("com\\.android.*")
-        includeGroupByRegex("com\\.google.*")
-      }
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "com.android.application" || requested.id.id.startsWith("com.android.")) {
+                useModule("com.android.tools.build:gradle:8.12.0")
+            }
+            if (requested.id.id == "org.jetbrains.kotlin.android" || requested.id.id == "kotlin-android" || requested.id.id.startsWith("org.jetbrains.kotlin.android")) {
+                useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.10")
+            }
+            if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.10")
+            }
+        }
     }
-    mavenCentral()
-    gradlePluginPortal()
-  }
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
 }
 
 dependencyResolutionManagement {
-  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-  repositories {
-    google {
-      content {
-        includeGroupByRegex("androidx.*")
-        includeGroupByRegex("com\\.android.*")
-        includeGroupByRegex("com\\.google.*")
-      }
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
     }
-    mavenCentral()
-  }
-}
-
-plugins {
-  id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
 rootProject.name = "KokoroReader"
-
 include(":app")

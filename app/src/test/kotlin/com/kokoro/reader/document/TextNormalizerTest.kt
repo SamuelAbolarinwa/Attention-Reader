@@ -55,3 +55,4 @@ class TextNormalizerTest {
         assertEquals("", TextNormalizer.normalize("   \n\t  "))
     }
 }
+

@@ -48,7 +48,7 @@ class MainActivity : ComponentActivity() {
         val app = application as KokoroReaderApp
 
         setContent {
-            val settings by app.preferences.settingsFlow.collectAsState(initial = app.preferences.settingsFlow)
+            val settings by app.preferences.settingsFlow.collectAsState(initial = com.kokoro.reader.data.preferences.ReaderSettings())
             val currentTheme = settings.themeMode
 
             KokoroReaderTheme(themeMode = currentTheme) {
@@ -245,3 +245,4 @@ fun KokoroAppNavHost(
         }
     }
 }
+

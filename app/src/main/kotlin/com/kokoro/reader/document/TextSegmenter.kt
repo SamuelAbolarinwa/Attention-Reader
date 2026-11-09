@@ -3,6 +3,7 @@ package com.kokoro.reader.document
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.model.WordToken
 import java.util.UUID
+import java.util.regex.Pattern
 
 object TextSegmenter {
 
@@ -163,3 +164,4 @@ object TextSegmenter {
         return tokens
     }
 }
+

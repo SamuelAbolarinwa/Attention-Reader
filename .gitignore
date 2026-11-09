@@ -10,6 +10,10 @@
 .cxx
 local.properties
 
+# Dependencies & Libraries
+app/libs/*.aar
+app/libs/*.jar
+
 # Model files & audio cache
 *.onnx
 *.bin

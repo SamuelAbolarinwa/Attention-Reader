@@ -53,3 +53,4 @@ interface KokoroEngine {
     fun generate(text: String, voice: KokoroVoice, speed: Float = 1.0f, wordTokens: List<WordToken> = emptyList()): Result<GeneratedAudioResult>
     fun release()
 }
+

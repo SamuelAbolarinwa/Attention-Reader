@@ -25,3 +25,4 @@ data class TextSegment(
     val previewText: String
         get() = if (text.length > 80) text.take(77) + "..." else text
 }
+

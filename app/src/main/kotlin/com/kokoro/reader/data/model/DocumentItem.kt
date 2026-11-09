@@ -35,3 +35,4 @@ data class DocumentItem(
     val formattedProgress: String
         get() = "${(progress * 100).toInt()}%"
 }
+

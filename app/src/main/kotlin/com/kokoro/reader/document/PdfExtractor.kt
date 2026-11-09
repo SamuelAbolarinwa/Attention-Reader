@@ -1,11 +1,11 @@
 package com.kokoro.reader.document
 
 import android.content.Context
-import com.tomroush.pdfbox.android.PDFBoxResourceLoader
-import com.tomroush.pdfbox.pdmodel.PDDocument
-import com.tomroush.pdfbox.pdmodel.encryption.InvalidPasswordException
-import com.tomroush.pdfbox.text.PDFTextStripper
-import com.tomroush.pdfbox.text.TextPosition
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
 import java.io.InputStream
 import java.io.StringWriter
 
@@ -116,3 +116,4 @@ object PdfExtractor {
         }
     }
 }
+

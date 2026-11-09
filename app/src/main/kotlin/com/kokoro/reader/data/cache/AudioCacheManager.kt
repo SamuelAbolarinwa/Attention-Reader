@@ -73,17 +73,17 @@ class AudioCacheManager(
         tempFile.renameTo(audioFile)
 
         val entity = CachedAudioEntity(
-            cacheKey = key,
-            documentId = documentId,
-            segmentIndex = segmentIndex,
-            textHash = hashText(text),
-            voiceId = voiceId,
-            audioFilePath = audioFile.absolutePath,
-            durationMs = durationMs,
-            timingsJson = timingsJson,
-            fileSizeBytes = audioFile.length(),
-            lastAccessedAt = System.currentTimeMillis(),
-            createdAt = System.currentTimeMillis()
+            key,
+            documentId,
+            segmentIndex,
+            hashText(text),
+            voiceId,
+            audioFile.absolutePath,
+            durationMs,
+            timingsJson,
+            audioFile.length(),
+            System.currentTimeMillis(),
+            System.currentTimeMillis()
         )
 
         database.cachedAudioDao().insertCachedAudio(entity)
@@ -138,3 +138,4 @@ class AudioCacheManager(
         return bytes.joinToString("") { "%02x".format(it) }.take(12)
     }
 }
+

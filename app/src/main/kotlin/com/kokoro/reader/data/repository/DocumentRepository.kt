@@ -13,9 +13,14 @@ import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.document.DocxExtractor
 import com.kokoro.reader.document.PdfExtractor
 import com.kokoro.reader.document.TextSegmenter
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -27,15 +32,28 @@ class DocumentRepository(
 ) {
     private val documentsDir = File(context.filesDir, "documents").apply { mkdirs() }
     private val textDir = File(context.filesDir, "text_content").apply { mkdirs() }
+    private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
-    val allDocumentsFlow: Flow<List<DocumentItem>> =
-        database.documentDao().getAllDocumentsFlow().map { entities ->
-            entities.map { it.toDomain() }
+    private val _documents = MutableStateFlow<List<DocumentItem>>(emptyList())
+    val allDocumentsFlow: Flow<List<DocumentItem>> = _documents.asStateFlow()
+
+    private val _bookmarks = MutableStateFlow<Map<String, List<Bookmark>>>(emptyMap())
+
+    init {
+        repositoryScope.launch {
+            refreshDocuments()
         }
+    }
+
+    suspend fun refreshDocuments() = withContext(Dispatchers.IO) {
+        val entities = database.documentDao().allDocuments
+        _documents.value = entities.map { it.toDomain() }
+    }
 
     fun searchDocumentsFlow(query: String): Flow<List<DocumentItem>> =
-        database.documentDao().searchDocumentsFlow(query).map { entities ->
-            entities.map { it.toDomain() }
+        _documents.map { list ->
+            if (query.isBlank()) list
+            else list.filter { it.title.contains(query, ignoreCase = true) }
         }
 
     suspend fun getDocumentById(id: String): DocumentItem? = withContext(Dispatchers.IO) {
@@ -64,6 +82,7 @@ class DocumentRepository(
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+        refreshDocuments()
         document
     }
 
@@ -161,6 +180,7 @@ class DocumentRepository(
             )
 
             database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+            refreshDocuments()
             Result.success(document)
         } catch (e: Exception) {
             Result.failure(e)
@@ -177,12 +197,13 @@ class DocumentRepository(
     suspend fun updateReadingProgress(documentId: String, segmentIndex: Int, wordIndex: Int, totalSegments: Int) = withContext(Dispatchers.IO) {
         val progress = if (totalSegments > 0) (segmentIndex.toFloat() / totalSegments).coerceIn(0f, 1f) else 0f
         database.documentDao().updateReadingProgress(
-            id = documentId,
-            segmentIndex = segmentIndex,
-            wordIndex = wordIndex,
-            progress = progress,
-            timestamp = System.currentTimeMillis()
+            documentId,
+            segmentIndex,
+            wordIndex,
+            progress,
+            System.currentTimeMillis()
         )
+        refreshDocuments()
     }
 
     suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {
@@ -193,35 +214,46 @@ class DocumentRepository(
             database.cachedAudioDao().deleteByDocumentId(documentId)
             database.bookmarkDao().deleteAllBookmarksForDocument(documentId)
             database.documentDao().deleteDocumentById(documentId)
+            refreshDocuments()
         }
     }
 
-    fun getBookmarksForDocumentFlow(documentId: String): Flow<List<Bookmark>> =
-        database.bookmarkDao().getBookmarksForDocumentFlow(documentId).map { entities ->
-            entities.map {
-                Bookmark(
-                    id = it.id,
-                    documentId = it.documentId,
-                    segmentIndex = it.segmentIndex,
-                    previewText = it.previewText,
-                    createdAt = it.createdAt
-                )
-            }
+    suspend fun refreshBookmarks(documentId: String) = withContext(Dispatchers.IO) {
+        val entities = database.bookmarkDao().getBookmarksForDocument(documentId)
+        val list = entities.map {
+            Bookmark(
+                id = it.id,
+                documentId = it.documentId,
+                segmentIndex = it.segmentIndex,
+                previewText = it.previewText,
+                createdAt = it.createdAt
+            )
         }
+        _bookmarks.update { it + (documentId to list) }
+    }
+
+    fun getBookmarksForDocumentFlow(documentId: String): Flow<List<Bookmark>> {
+        repositoryScope.launch { refreshBookmarks(documentId) }
+        return _bookmarks.map { it[documentId] ?: emptyList() }
+    }
 
     suspend fun addBookmark(documentId: String, segmentIndex: Int, previewText: String) = withContext(Dispatchers.IO) {
         val bookmark = BookmarkEntity(
-            id = UUID.randomUUID().toString(),
-            documentId = documentId,
-            segmentIndex = segmentIndex,
-            previewText = previewText.take(100),
-            createdAt = System.currentTimeMillis()
+            UUID.randomUUID().toString(),
+            documentId,
+            segmentIndex,
+            previewText.take(100),
+            System.currentTimeMillis()
         )
         database.bookmarkDao().insertBookmark(bookmark)
+        refreshBookmarks(documentId)
     }
 
-    suspend fun removeBookmark(bookmarkId: String) = withContext(Dispatchers.IO) {
+    suspend fun removeBookmark(bookmarkId: String, documentId: String? = null) = withContext(Dispatchers.IO) {
         database.bookmarkDao().deleteBookmarkById(bookmarkId)
+        if (documentId != null) {
+            refreshBookmarks(documentId)
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {

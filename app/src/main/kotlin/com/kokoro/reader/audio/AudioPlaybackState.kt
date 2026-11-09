@@ -8,3 +8,4 @@ sealed class AudioPlaybackState {
     object Stopped : AudioPlaybackState()
     data class Error(val message: String) : AudioPlaybackState()
 }
+

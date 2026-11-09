@@ -5,3 +5,4 @@ enum class DocumentType {
     DOCX,
     TEXT
 }
+

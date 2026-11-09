@@ -68,3 +68,4 @@ class DocxExtractorTest {
         DocxExtractor.extractText(ByteArrayInputStream(baos.toByteArray()))
     }
 }
+

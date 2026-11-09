@@ -6,6 +6,7 @@ import com.kokoro.reader.data.cache.AudioCacheManager
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.tts.KokoroEngine
+import com.kokoro.reader.tts.TimingExtractor
 import com.kokoro.reader.tts.TtsDiagnosticsTracker
 import com.kokoro.reader.tts.WordTiming
 import kotlinx.coroutines.CoroutineScope
@@ -326,3 +327,4 @@ class AudioProgressiveQueue(
         null
     }
 }
+

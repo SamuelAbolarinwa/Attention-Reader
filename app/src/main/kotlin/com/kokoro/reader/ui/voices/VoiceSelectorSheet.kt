@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,7 +44,8 @@ fun VoiceSelectorSheet(
     onPreviewVoice: (KokoroVoice) -> Unit,
     onDismiss: () -> Unit,
     sheetState: SheetState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    previewingVoiceId: String? = null
 ) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -75,9 +77,11 @@ fun VoiceSelectorSheet(
             ) {
                 items(KokoroVoice.ALL_VOICES) { voice ->
                     val isSelected = voice.id == selectedVoiceId
+                    val isPreviewing = voice.id == previewingVoiceId
                     VoiceItemCard(
                         voice = voice,
                         isSelected = isSelected,
+                        isPreviewing = isPreviewing,
                         onSelect = { onVoiceSelected(voice) },
                         onPreview = { onPreviewVoice(voice) }
                     )
@@ -95,6 +99,7 @@ fun VoiceSelectorSheet(
 private fun VoiceItemCard(
     voice: KokoroVoice,
     isSelected: Boolean,
+    isPreviewing: Boolean,
     onSelect: () -> Unit,
     onPreview: () -> Unit
 ) {
@@ -164,17 +169,26 @@ private fun VoiceItemCard(
             // Preview Play button
             IconButton(
                 onClick = onPreview,
+                enabled = !isPreviewing,
                 modifier = Modifier
                     .size(38.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
             ) {
-                Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = "Preview voice",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
+                if (isPreviewing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "Preview voice",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

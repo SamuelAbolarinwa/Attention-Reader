@@ -197,7 +197,7 @@ fun KokoroAppNavHost(
                         override fun <T : ViewModel> create(modelClass: Class<T>): T {
                             val vm = ReaderViewModel(
                                 app.documentRepository,
-                                app.progressiveQueue,
+                                app.narrationCoordinator,
                                 app.playerEngine,
                                 app.preferences,
                                 app

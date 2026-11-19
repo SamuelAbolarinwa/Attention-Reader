@@ -9,6 +9,7 @@ import com.kokoro.reader.tts.KokoroModelCatalog
 import com.kokoro.reader.tts.KokoroModelManager
 import com.kokoro.reader.tts.KokoroModelVariant
 import com.kokoro.reader.tts.ModelDownloadProgress
+import com.kokoro.reader.util.SingleFlightExecutor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +30,7 @@ class ModelManagementViewModel(
 ) : ViewModel() {
 
     private val modelManager: KokoroModelManager = app.modelManager
+    private val singleFlight = SingleFlightExecutor()
 
     private val _uiState = MutableStateFlow(ModelManagementUiState())
     val uiState: StateFlow<ModelManagementUiState> = _uiState.asStateFlow()
@@ -52,13 +54,15 @@ class ModelManagementViewModel(
 
     fun downloadModel(variantId: String) {
         viewModelScope.launch {
-            val result = modelManager.downloadModel(variantId)
-            refreshStatus()
-            result.onSuccess {
-                app.ensureTtsInitialized()
-            }
-            result.onFailure {
-                _uiState.value = _uiState.value.copy(error = it.localizedMessage ?: "Download failed")
+            singleFlight.executeGuarded("download_$variantId") {
+                val result = modelManager.downloadModel(variantId)
+                refreshStatus()
+                result.onSuccess {
+                    app.ensureTtsInitialized()
+                }
+                result.onFailure {
+                    _uiState.value = _uiState.value.copy(error = it.localizedMessage ?: "Download failed")
+                }
             }
         }
     }
@@ -75,43 +79,64 @@ class ModelManagementViewModel(
     }
 
     fun playTestAudio(voice: KokoroVoice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)) {
+        if (_uiState.value.isTestingAudio) return
         viewModelScope.launch(Dispatchers.Default) {
-            _uiState.value = _uiState.value.copy(isTestingAudio = true, testAudioMessage = "Synthesizing test audio...")
-            try {
-                if (!app.ensureTtsInitialized()) {
+            singleFlight.executeGuarded("test_audio_${voice.id}") {
+                _uiState.value = _uiState.value.copy(isTestingAudio = true, testAudioMessage = "Synthesizing test audio...")
+                try {
+                    // Check cache first
+                    val cachedPcm = app.cacheManager.getCachedVoicePreview("test_${voice.id}")
+                    if (cachedPcm != null) {
+                        Log.i("KokoroTTS", "Playing cached test audio (${cachedPcm.size} bytes)...")
+                        _uiState.value = _uiState.value.copy(
+                            isTestingAudio = false,
+                            testAudioMessage = "Playing cached audio..."
+                        )
+                        app.playerEngine.playPcmChunk(
+                            pcm16Bytes = cachedPcm,
+                            segmentIndex = -1,
+                            durationMs = (cachedPcm.size / 2 / 24).toLong()
+                        )
+                        return@executeGuarded
+                    }
+
+                    if (!app.ensureTtsInitialized()) {
+                        _uiState.value = _uiState.value.copy(
+                            isTestingAudio = false,
+                            error = "Please wait: Kokoro model weights are not initialized."
+                        )
+                        return@executeGuarded
+                    }
+
+                    Log.i("KokoroTTS", "Generating test audio with voice ${voice.name}...")
+                    val sampleText = "Hello! Kokoro neural text to speech is running locally on your TECNO Spark device."
+                    val genResult = app.ttsEngine.generate(
+                        text = sampleText,
+                        voice = voice,
+                        speed = 1.0f,
+                        wordTokens = emptyList()
+                    ).getOrThrow()
+
+                    app.cacheManager.putCachedVoicePreview("test_${voice.id}", genResult.pcm16Bytes)
+
+                    Log.i("KokoroTTS", "Playing test audio (${genResult.durationMs}ms)...")
                     _uiState.value = _uiState.value.copy(
                         isTestingAudio = false,
-                        error = "Please wait: Kokoro model weights are not initialized."
+                        testAudioMessage = "Playing audio (${genResult.durationMs}ms)..."
                     )
-                    return@launch
+
+                    app.playerEngine.playPcmChunk(
+                        pcm16Bytes = genResult.pcm16Bytes,
+                        segmentIndex = -1,
+                        durationMs = genResult.durationMs
+                    )
+                } catch (e: Exception) {
+                    Log.e("KokoroTTS", "Test audio playback failed", e)
+                    _uiState.value = _uiState.value.copy(
+                        isTestingAudio = false,
+                        error = "Failed to play test audio: ${e.message}"
+                    )
                 }
-
-                Log.i("KokoroTTS", "Generating test audio with voice ${voice.name}...")
-                val sampleText = "Hello! Kokoro neural text to speech is running locally on your TECNO Spark device."
-                val genResult = app.ttsEngine.generate(
-                    text = sampleText,
-                    voice = voice,
-                    speed = 1.0f,
-                    wordTokens = emptyList()
-                ).getOrThrow()
-
-                Log.i("KokoroTTS", "Playing test audio (${genResult.durationMs}ms)...")
-                _uiState.value = _uiState.value.copy(
-                    isTestingAudio = false,
-                    testAudioMessage = "Playing audio (${genResult.durationMs}ms)..."
-                )
-
-                app.playerEngine.playPcmChunk(
-                    pcm16Bytes = genResult.pcm16Bytes,
-                    segmentIndex = -1,
-                    durationMs = genResult.durationMs
-                )
-            } catch (e: Exception) {
-                Log.e("KokoroTTS", "Test audio playback failed", e)
-                _uiState.value = _uiState.value.copy(
-                    isTestingAudio = false,
-                    error = "Failed to play test audio: ${e.message}"
-                )
             }
         }
     }

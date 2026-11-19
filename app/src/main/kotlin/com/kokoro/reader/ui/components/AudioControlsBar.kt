@@ -1,6 +1,8 @@
 package com.kokoro.reader.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,8 @@ import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -56,7 +60,10 @@ fun AudioControlsBar(
     onNextClicked: () -> Unit,
     onSpeedChanged: (Float) -> Unit,
     onVoiceSelectClicked: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bufferedDurationSec: Float = 0f,
+    onSeekBack15Clicked: () -> Unit = {},
+    onSeekForward15Clicked: () -> Unit = {}
 ) {
     var showSpeedMenu by remember { mutableStateOf(false) }
     val speedPresets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
@@ -70,8 +77,50 @@ fun AudioControlsBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
+            // Preparation Banner (when in Smooth Reading mode pre-buffering)
+            AnimatedVisibility(
+                visible = playbackState is AudioPlaybackState.Preparing,
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                if (playbackState is AudioPlaybackState.Preparing) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = playbackState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${playbackState.progressPercent}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { playbackState.progressPercent / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(1.5.dp)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                        )
+                    }
+                }
+            }
+
             // Reading Progress Indicator
             LinearProgressIndicator(
                 progress = { progress },
@@ -80,10 +129,10 @@ fun AudioControlsBar(
                     .height(4.dp)
                     .clip(RoundedCornerShape(2.dp)),
                 color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
+                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Main Controls Row
             Row(
@@ -97,7 +146,7 @@ fun AudioControlsBar(
                         .clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .clickable { onVoiceSelectClicked() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -106,7 +155,7 @@ fun AudioControlsBar(
                         modifier = Modifier.size(16.dp),
                         tint = MaterialTheme.colorScheme.primary
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = currentVoice.name,
                         style = MaterialTheme.typography.labelMedium,
@@ -114,16 +163,33 @@ fun AudioControlsBar(
                     )
                 }
 
-                // Transport Controls: Prev, Play/Pause, Next
+                // Transport Controls: Prev Sentence, -15s, Play/Pause, +15s, Next Sentence
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    IconButton(onClick = onPreviousClicked) {
+                    // Previous Sentence
+                    IconButton(
+                        onClick = onPreviousClicked,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipPrevious,
+                            contentDescription = "Previous Sentence",
+                            modifier = Modifier.size(22.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    // Seek -15 seconds
+                    IconButton(
+                        onClick = onSeekBack15Clicked,
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.FastRewind,
-                            contentDescription = "Previous Sentence",
-                            modifier = Modifier.size(28.dp),
+                            contentDescription = "Rewind 15 seconds",
+                            modifier = Modifier.size(24.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -131,15 +197,15 @@ fun AudioControlsBar(
                     // Play/Pause / Buffering button
                     Box(
                         modifier = Modifier
-                            .size(54.dp)
+                            .size(52.dp)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.primary)
                             .clickable { onPlayPauseClicked() },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isBuffering || playbackState is AudioPlaybackState.Buffering) {
+                        if (isBuffering || playbackState is AudioPlaybackState.Buffering || playbackState is AudioPlaybackState.Preparing) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(26.dp),
+                                modifier = Modifier.size(24.dp),
                                 color = MaterialTheme.colorScheme.onPrimary,
                                 strokeWidth = 2.5.dp
                             )
@@ -148,17 +214,34 @@ fun AudioControlsBar(
                             Icon(
                                 imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(32.dp),
+                                modifier = Modifier.size(30.dp),
                                 tint = MaterialTheme.colorScheme.onPrimary
                             )
                         }
                     }
 
-                    IconButton(onClick = onNextClicked) {
+                    // Seek +15 seconds
+                    IconButton(
+                        onClick = onSeekForward15Clicked,
+                        modifier = Modifier.size(36.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Default.FastForward,
+                            contentDescription = "Forward 15 seconds",
+                            modifier = Modifier.size(24.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    // Next Sentence
+                    IconButton(
+                        onClick = onNextClicked,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SkipNext,
                             contentDescription = "Next Sentence",
-                            modifier = Modifier.size(28.dp),
+                            modifier = Modifier.size(22.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -171,16 +254,16 @@ fun AudioControlsBar(
                             .clip(RoundedCornerShape(16.dp))
                             .background(MaterialTheme.colorScheme.surface)
                             .clickable { showSpeedMenu = true }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Default.Speed,
                             contentDescription = "Speed",
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                             tint = MaterialTheme.colorScheme.primary
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
                         Text(
                             text = "${currentSpeed}x",
                             style = MaterialTheme.typography.labelMedium,
@@ -207,4 +290,3 @@ fun AudioControlsBar(
         }
     }
 }
-

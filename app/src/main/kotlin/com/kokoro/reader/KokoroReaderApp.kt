@@ -4,6 +4,7 @@ import android.app.Application
 import android.util.Log
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.AudioProgressiveQueue
+import com.kokoro.reader.audio.NarrationCoordinator
 import com.kokoro.reader.data.cache.AudioCacheManager
 import com.kokoro.reader.data.db.AppDatabase
 import com.kokoro.reader.data.preferences.ReaderPreferences
@@ -45,6 +46,9 @@ class KokoroReaderApp : Application() {
     lateinit var playerEngine: AudioPlayerEngine
         private set
 
+    lateinit var narrationCoordinator: NarrationCoordinator
+        private set
+
     lateinit var progressiveQueue: AudioProgressiveQueue
         private set
 
@@ -60,6 +64,7 @@ class KokoroReaderApp : Application() {
         modelManager = KokoroModelManager(this)
         ttsEngine = KokoroSherpaBackend(this)
         playerEngine = AudioPlayerEngine(this)
+        narrationCoordinator = NarrationCoordinator(this, ttsEngine, cacheManager, playerEngine, documentRepository, preferences)
         progressiveQueue = AudioProgressiveQueue(this, ttsEngine, cacheManager, playerEngine)
 
         // Warm up model early if already installed

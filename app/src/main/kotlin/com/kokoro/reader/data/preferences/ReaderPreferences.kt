@@ -27,7 +27,8 @@ data class ReaderSettings(
     val defaultPlaybackSpeed: Float = 1.0f,
     val maxCacheSizeMb: Int = 250,
     val prefetchDurationSeconds: Int = 25,
-    val inferenceThreads: Int = 2
+    val inferenceThreads: Int = 2,
+    val readingStartMode: String = "SMOOTH_READING" // SMOOTH_READING (Default: pre-buffers 15-25s) or QUICK_START (starts on 1st chunk)
 )
 
 class ReaderPreferences(private val context: Context) {
@@ -45,6 +46,7 @@ class ReaderPreferences(private val context: Context) {
         val MAX_CACHE_SIZE_MB = intPreferencesKey("max_cache_size_mb")
         val PREFETCH_SECONDS = intPreferencesKey("prefetch_duration_seconds")
         val INFERENCE_THREADS = intPreferencesKey("inference_threads")
+        val READING_START_MODE = stringPreferencesKey("reading_start_mode")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
@@ -60,7 +62,8 @@ class ReaderPreferences(private val context: Context) {
             defaultPlaybackSpeed = prefs[Keys.DEFAULT_PLAYBACK_SPEED] ?: 1.0f,
             maxCacheSizeMb = prefs[Keys.MAX_CACHE_SIZE_MB] ?: 250,
             prefetchDurationSeconds = prefs[Keys.PREFETCH_SECONDS] ?: 25,
-            inferenceThreads = prefs[Keys.INFERENCE_THREADS] ?: 2
+            inferenceThreads = prefs[Keys.INFERENCE_THREADS] ?: 2,
+            readingStartMode = prefs[Keys.READING_START_MODE] ?: "SMOOTH_READING"
         )
     }
 
@@ -110,6 +113,10 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun updateInferenceThreads(threads: Int) {
         context.dataStore.edit { it[Keys.INFERENCE_THREADS] = threads }
+    }
+
+    suspend fun updateReadingStartMode(mode: String) {
+        context.dataStore.edit { it[Keys.READING_START_MODE] = mode }
     }
 }
 

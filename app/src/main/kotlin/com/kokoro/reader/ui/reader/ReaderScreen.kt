@@ -68,6 +68,7 @@ fun ReaderScreen(
     val settings by viewModel.settings.collectAsState()
     val playbackState by viewModel.playbackState.collectAsState()
     val isBuffering by viewModel.isBuffering.collectAsState()
+    val bufferedDurationSec by viewModel.bufferedDurationSec.collectAsState()
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -142,9 +143,12 @@ fun ReaderScreen(
                 currentVoice = uiState.currentVoice,
                 currentSpeed = uiState.currentSpeed,
                 progress = progress,
+                bufferedDurationSec = bufferedDurationSec,
                 onPlayPauseClicked = { viewModel.togglePlayPause() },
                 onPreviousClicked = { viewModel.skipPrevious() },
                 onNextClicked = { viewModel.skipNext() },
+                onSeekBack15Clicked = { viewModel.seekRelativeMs(-15000L) },
+                onSeekForward15Clicked = { viewModel.seekRelativeMs(15000L) },
                 onSpeedChanged = { viewModel.setSpeed(it) },
                 onVoiceSelectClicked = { showVoiceSheet = true }
             )
@@ -220,6 +224,7 @@ fun ReaderScreen(
     if (showVoiceSheet) {
         VoiceSelectorSheet(
             selectedVoiceId = uiState.currentVoice.id,
+            previewingVoiceId = uiState.previewingVoiceId,
             onVoiceSelected = { voice ->
                 viewModel.setVoice(voice)
                 showVoiceSheet = false

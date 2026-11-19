@@ -13,6 +13,7 @@ class AudioCacheManager(
     private val database: AppDatabase
 ) {
     private val cacheDir = File(context.cacheDir, "audio_cache").apply { mkdirs() }
+    private val voicePreviewDir = File(context.cacheDir, "voice_previews").apply { mkdirs() }
 
     @Volatile
     private var currentlyPlayingKey: String? = null
@@ -130,7 +131,24 @@ class AudioCacheManager(
 
     suspend fun clearAllCache() = withContext(Dispatchers.IO) {
         cacheDir.listFiles()?.forEach { it.delete() }
+        voicePreviewDir.listFiles()?.forEach { it.delete() }
         database.cachedAudioDao().clearAll()
+    }
+
+    suspend fun getCachedVoicePreview(voiceId: String): ByteArray? = withContext(Dispatchers.IO) {
+        val file = File(voicePreviewDir, "preview_${voiceId}.pcm")
+        if (file.exists() && file.length() > 0) {
+            file.readBytes()
+        } else {
+            null
+        }
+    }
+
+    suspend fun putCachedVoicePreview(voiceId: String, pcmBytes: ByteArray) = withContext(Dispatchers.IO) {
+        val file = File(voicePreviewDir, "preview_${voiceId}.pcm")
+        val tmp = File(voicePreviewDir, "preview_${voiceId}.tmp")
+        tmp.writeBytes(pcmBytes)
+        tmp.renameTo(file)
     }
 
     private fun hashText(text: String): String {

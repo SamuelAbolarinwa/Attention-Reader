@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -195,7 +196,8 @@ fun ModelManagementScreen(
                         variant = variant,
                         isInstalled = isInstalled,
                         onDownload = { viewModel.downloadModel(variant.id) },
-                        onDelete = { modelToDelete = variant.id }
+                        onDelete = { modelToDelete = variant.id },
+                        onTestAudio = { viewModel.playTestAudio() }
                     )
                 }
             }
@@ -244,7 +246,8 @@ private fun ModelVariantCard(
     variant: KokoroModelVariant,
     isInstalled: Boolean,
     onDownload: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onTestAudio: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -301,13 +304,27 @@ private fun ModelVariantCard(
             Spacer(modifier = Modifier.height(14.dp))
 
             if (isInstalled) {
-                OutlinedButton(
-                    onClick = onDelete,
-                    shape = RoundedCornerShape(10.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Delete Model Files")
+                    Button(
+                        onClick = onTestAudio,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Test Voice")
+                    }
+
+                    OutlinedButton(
+                        onClick = onDelete,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Delete")
+                    }
                 }
             } else {
                 Button(

@@ -1,7 +1,9 @@
 package com.kokoro.reader.ui.reader
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kokoro.reader.KokoroReaderApp
 import com.kokoro.reader.audio.AudioPlaybackState
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.AudioProgressiveQueue
@@ -13,6 +15,7 @@ import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.preferences.ReaderSettings
 import com.kokoro.reader.data.repository.DocumentRepository
 import com.kokoro.reader.tts.TimingExtractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,7 +39,8 @@ class ReaderViewModel(
     private val documentRepository: DocumentRepository,
     private val progressiveQueue: AudioProgressiveQueue,
     private val playerEngine: AudioPlayerEngine,
-    private val preferences: ReaderPreferences
+    private val preferences: ReaderPreferences,
+    private val app: KokoroReaderApp
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ReaderUiState())
@@ -158,6 +162,35 @@ class ReaderViewModel(
     fun setVoice(voice: KokoroVoice) {
         _uiState.value = _uiState.value.copy(currentVoice = voice)
         progressiveQueue.setVoice(voice)
+    }
+
+    fun previewVoice(voice: KokoroVoice) {
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                if (!app.ensureTtsInitialized()) {
+                    _uiState.value = _uiState.value.copy(errorMessage = "Kokoro model not initialized yet. Please download a model.")
+                    return@launch
+                }
+                Log.i("KokoroTTS", "Synthesizing test preview for voice ${voice.name} (${voice.id})...")
+                val sampleText = "Hello! I am ${voice.name}. This is Kokoro offline neural speech on your device."
+                val genResult = app.ttsEngine.generate(
+                    text = sampleText,
+                    voice = voice,
+                    speed = 1.0f,
+                    wordTokens = emptyList()
+                ).getOrThrow()
+
+                Log.i("KokoroTTS", "Playing test voice preview (${genResult.durationMs}ms)...")
+                playerEngine.playPcmChunk(
+                    pcm16Bytes = genResult.pcm16Bytes,
+                    segmentIndex = -1,
+                    durationMs = genResult.durationMs
+                )
+            } catch (e: Exception) {
+                Log.e("KokoroTTS", "Failed to play voice preview", e)
+                _uiState.value = _uiState.value.copy(errorMessage = "Voice preview failed: ${e.message}")
+            }
+        }
     }
 
     fun setAutoScrollSuspended(suspended: Boolean) {

@@ -35,73 +35,124 @@ data class ModelDownloadProgress(
 )
 
 object KokoroModelCatalog {
-    // Official Hugging Face repository releases for sherpa-onnx Kokoro
+    // 1. FP32 Model: Original High-Fidelity Kokoro multi-lang v1.0
     val KOKORO_MULTI_LANG_V1 = KokoroModelVariant(
         id = "kokoro_multi_lang_v1",
-        name = "Kokoro-82M Multi-Lang (Recommended)",
-        description = "High-fidelity English neural voices (Heart, Bella, Nicole, Emma, Fable, George). Optimized for ARM64 CPU.",
-        precision = "FP32/INT8",
+        name = "Kokoro-82M Multi-Lang (Original FP32)",
+        description = "High-fidelity English neural voices (Heart, Bella, Nicole, Emma, Fable, George). Unquantized FP32 weights.",
+        precision = "FP32",
         downloadSizeBytes = 360L * 1024 * 1024,
         baseUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main",
         files = listOf(
             ModelFileEntry(
                 relativePath = "model.onnx",
                 downloadUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main/model.onnx",
-                expectedSizeBytes = 342000000L
+                expectedSizeBytes = 325560556L
             ),
             ModelFileEntry(
                 relativePath = "voices.bin",
                 downloadUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main/voices.bin",
-                expectedSizeBytes = 29600000L
+                expectedSizeBytes = 28200960L
             ),
             ModelFileEntry(
                 relativePath = "tokens.txt",
                 downloadUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main/tokens.txt",
-                expectedSizeBytes = 12000L
+                expectedSizeBytes = 687L
             ),
             ModelFileEntry(
                 relativePath = "lexicon-us-en.txt",
                 downloadUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main/lexicon-us-en.txt",
-                expectedSizeBytes = 6200000L
+                expectedSizeBytes = 5956885L
             ),
             ModelFileEntry(
                 relativePath = "lexicon-gb-en.txt",
                 downloadUrl = "https://huggingface.co/csukuangfj/kokoro-multi-lang-v1_0/resolve/main/lexicon-gb-en.txt",
-                expectedSizeBytes = 6600000L
+                expectedSizeBytes = 6366635L
             )
         )
     )
 
-    val KOKORO_EN_V0_19 = KokoroModelVariant(
-        id = "kokoro_en_v0_19",
-        name = "Kokoro-82M English Lightweight",
-        description = "Compact English model with lower memory footprint for fast initial synthesis.",
+    // 2. INT8 Model (Recommended): Quantized Kokoro multi-lang v1.0 with identical voices (Heart, Bella, etc.)
+    val KOKORO_INT8_MULTI_LANG_V1_0 = KokoroModelVariant(
+        id = "kokoro_int8_multi_lang_v1_0",
+        name = "Kokoro-82M Multi-Lang Fast (INT8 - Recommended)",
+        description = "Quantized INT8 model for ARM64 CPU. ~3x faster inference, ultra-low latency, compatible with Heart and all English voices.",
         precision = "INT8",
-        downloadSizeBytes = 290L * 1024 * 1024,
-        baseUrl = "https://huggingface.co/csukuangfj/kokoro-en-v0_19/resolve/main",
+        downloadSizeBytes = 150L * 1024 * 1024,
+        baseUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main",
         files = listOf(
             ModelFileEntry(
-                relativePath = "model.onnx",
-                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-en-v0_19/resolve/main/model.onnx",
-                expectedSizeBytes = 280000000L
+                relativePath = "model.int8.onnx",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/model.int8.onnx",
+                expectedSizeBytes = 114202993L
             ),
             ModelFileEntry(
                 relativePath = "voices.bin",
-                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-en-v0_19/resolve/main/voices.bin",
-                expectedSizeBytes = 14000000L
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/voices.bin",
+                expectedSizeBytes = 28200960L
             ),
             ModelFileEntry(
                 relativePath = "tokens.txt",
-                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-en-v0_19/resolve/main/tokens.txt",
-                expectedSizeBytes = 10000L
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/tokens.txt",
+                expectedSizeBytes = 687L
+            ),
+            ModelFileEntry(
+                relativePath = "lexicon-us-en.txt",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-us-en.txt",
+                expectedSizeBytes = 5956885L
+            ),
+            ModelFileEntry(
+                relativePath = "lexicon-gb-en.txt",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_0/resolve/main/lexicon-gb-en.txt",
+                expectedSizeBytes = 6366635L
             )
         )
     )
 
-    val ALL_VARIANTS = listOf(KOKORO_MULTI_LANG_V1, KOKORO_EN_V0_19)
+    // 3. INT8 Model v1.1: Official Sherpa-ONNX 103-speaker multi-language release
+    val KOKORO_INT8_MULTI_LANG_V1_1 = KokoroModelVariant(
+        id = "kokoro_int8_multi_lang_v1_1",
+        name = "Kokoro-82M Multi-Lang v1.1 (INT8 - 103 Voices)",
+        description = "Official Sherpa-ONNX v1.1 release with 103 speakers (Maple, Sol, Vale, etc.). Fast INT8 quantization.",
+        precision = "INT8",
+        downloadSizeBytes = 180L * 1024 * 1024,
+        baseUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main",
+        files = listOf(
+            ModelFileEntry(
+                relativePath = "model.int8.onnx",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main/model.int8.onnx",
+                expectedSizeBytes = 114203914L
+            ),
+            ModelFileEntry(
+                relativePath = "voices.bin",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main/voices.bin",
+                expectedSizeBytes = 53790720L
+            ),
+            ModelFileEntry(
+                relativePath = "tokens.txt",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main/tokens.txt",
+                expectedSizeBytes = 1111L
+            ),
+            ModelFileEntry(
+                relativePath = "lexicon-us-en.txt",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main/lexicon-us-en.txt",
+                expectedSizeBytes = 5956885L
+            ),
+            ModelFileEntry(
+                relativePath = "lexicon-gb-en.txt",
+                downloadUrl = "https://huggingface.co/csukuangfj/kokoro-int8-multi-lang-v1_1/resolve/main/lexicon-gb-en.txt",
+                expectedSizeBytes = 6366635L
+            )
+        )
+    )
+
+    val ALL_VARIANTS = listOf(
+        KOKORO_INT8_MULTI_LANG_V1_0,
+        KOKORO_MULTI_LANG_V1,
+        KOKORO_INT8_MULTI_LANG_V1_1
+    )
 
     fun getVariant(id: String): KokoroModelVariant {
         return ALL_VARIANTS.find { it.id == id } ?: KOKORO_MULTI_LANG_V1
     }
 }
-

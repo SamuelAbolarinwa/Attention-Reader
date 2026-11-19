@@ -225,7 +225,7 @@ fun ReaderScreen(
                 showVoiceSheet = false
             },
             onPreviewVoice = { voice ->
-                viewModel.setVoice(voice)
+                viewModel.previewVoice(voice)
             },
             onDismiss = { showVoiceSheet = false },
             sheetState = voiceSheetState

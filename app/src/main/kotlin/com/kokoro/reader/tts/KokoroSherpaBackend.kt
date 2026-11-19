@@ -2,96 +2,139 @@ package com.kokoro.reader.tts
 
 import android.content.Context
 import android.util.Log
+import com.k2fsa.sherpa.onnx.GeneratedAudio
+import com.k2fsa.sherpa.onnx.OfflineTts
+import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.WordToken
 import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class KokoroSherpaBackend(private val context: Context) : KokoroEngine {
 
     companion object {
         private const val TAG = "KokoroSherpaBackend"
+        private const val LOGCAT_TAG = "KokoroTTS"
         const val SAMPLE_RATE = 24000
     }
 
-    private var offlineTtsInstance: Any? = null
+    private var offlineTts: OfflineTts? = null
     @Volatile
     private var isEngineReady = false
     private var modelDirRef: File? = null
+    private var currentThreads: Int = 2
+    private val synthesisLock = ReentrantLock()
 
     override fun initialize(modelDir: File, numThreads: Int): Result<Unit> {
         return try {
+            // Check if already initialized with the same model directory and thread count
+            if (isEngineReady && offlineTts != null && modelDirRef?.absolutePath == modelDir.absolutePath && currentThreads == numThreads) {
+                Log.i(LOGCAT_TAG, "Kokoro engine is already warm and initialized with ${modelDir.name} ($numThreads threads). Reusing instance.")
+                return Result.success(Unit)
+            }
+
             val startTime = System.currentTimeMillis()
             modelDirRef = modelDir
+            currentThreads = numThreads
 
-            val modelFile = File(modelDir, "model.onnx")
+            // Pick INT8 quantized model if available for ~3x faster inference, else fallback to FP32
+            val modelFile = when {
+                File(modelDir, "model.int8.onnx").exists() -> File(modelDir, "model.int8.onnx")
+                File(modelDir, "model.onnx").exists() -> File(modelDir, "model.onnx")
+                else -> File(modelDir, "model.onnx")
+            }
             val voicesFile = File(modelDir, "voices.bin")
             val tokensFile = File(modelDir, "tokens.txt")
             val dataDir = File(modelDir, "espeak-ng-data")
-            val lexiconFile = File(modelDir, "lexicon-us-en.txt")
+            val lexiconUsFile = File(modelDir, "lexicon-us-en.txt")
+            val lexiconGbFile = File(modelDir, "lexicon-gb-en.txt")
 
             if (!modelFile.exists() || !voicesFile.exists() || !tokensFile.exists()) {
-                return Result.failure(IllegalStateException("Missing model files in ${modelDir.absolutePath}"))
+                val err = "Missing required model files in ${modelDir.absolutePath}"
+                Log.e(TAG, err)
+                Log.e(LOGCAT_TAG, err)
+                return Result.failure(IllegalStateException(err))
             }
 
-            // Attempt reflection instantiation of Sherpa-ONNX OfflineTts
+            val lexiconPath = when {
+                lexiconUsFile.exists() && lexiconGbFile.exists() ->
+                    "${lexiconUsFile.absolutePath},${lexiconGbFile.absolutePath}"
+                lexiconUsFile.exists() -> lexiconUsFile.absolutePath
+                lexiconGbFile.exists() -> lexiconGbFile.absolutePath
+                else -> ""
+            }
+
+            val precision = if (modelFile.name.contains("int8")) "INT8" else "FP32"
+            Log.i(TAG, "Initializing Sherpa-ONNX Kokoro-82M engine ($precision)...")
+            Log.i(LOGCAT_TAG, "Initializing Sherpa-ONNX Kokoro-82M engine ($precision)...")
+            Log.i(LOGCAT_TAG, "Model: ${modelFile.name} (${modelFile.length() / (1024 * 1024)}MB)")
+            Log.i(LOGCAT_TAG, "Voices: ${voicesFile.name} (${voicesFile.length() / (1024 * 1024)}MB)")
+            Log.i(LOGCAT_TAG, "Tokens: ${tokensFile.name}")
+            Log.i(LOGCAT_TAG, "Lexicon: $lexiconPath")
+            Log.i(LOGCAT_TAG, "Threads: $numThreads")
+
+            // Release any existing instance safely
+            release()
+
             try {
-                val kokoroConfigClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsKokoroModelConfig")
-                val kokoroConfig = kokoroConfigClass.getDeclaredConstructor().newInstance()
-
-                kokoroConfigClass.getField("model").set(kokoroConfig, modelFile.absolutePath)
-                kokoroConfigClass.getField("voices").set(kokoroConfig, voicesFile.absolutePath)
-                kokoroConfigClass.getField("tokens").set(kokoroConfig, tokensFile.absolutePath)
-                if (dataDir.exists()) {
-                    kokoroConfigClass.getField("dataDir").set(kokoroConfig, dataDir.absolutePath)
+                val kokoroConfig = OfflineTtsKokoroModelConfig().apply {
+                    this.model = modelFile.absolutePath
+                    this.voices = voicesFile.absolutePath
+                    this.tokens = tokensFile.absolutePath
+                    if (dataDir.exists()) {
+                        this.dataDir = dataDir.absolutePath
+                    }
+                    this.lexicon = lexiconPath
+                    this.dictDir = ""
+                    this.lengthScale = 1.0f
                 }
-                if (lexiconFile.exists()) {
-                    kokoroConfigClass.getField("lexicon").set(kokoroConfig, lexiconFile.absolutePath)
+
+                val modelConfig = OfflineTtsModelConfig().apply {
+                    this.kokoro = kokoroConfig
+                    this.numThreads = numThreads.coerceIn(1, 4)
+                    this.debug = false
+                    this.provider = "cpu"
                 }
 
-                val modelConfigClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig")
-                val modelConfig = modelConfigClass.getDeclaredConstructor().newInstance()
-                modelConfigClass.getField("kokoro").set(modelConfig, kokoroConfig)
-                modelConfigClass.getField("numThreads").set(modelConfig, numThreads)
-                modelConfigClass.getField("provider").set(modelConfig, "cpu")
+                val ttsConfig = OfflineTtsConfig().apply {
+                    this.model = modelConfig
+                    this.maxNumSentences = 1
+                }
 
-                val ttsConfigClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig")
-                val ttsConfig = ttsConfigClass.getDeclaredConstructor().newInstance()
-                ttsConfigClass.getField("model").set(ttsConfig, modelConfig)
-
-                val ttsClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts")
-                offlineTtsInstance = ttsClass.getDeclaredConstructor(ttsConfigClass).newInstance(ttsConfig)
-
+                // Construct Sherpa-ONNX OfflineTts from local files (assetManager = null)
+                val tts = OfflineTts(null, ttsConfig)
+                offlineTts = tts
                 isEngineReady = true
+
                 val loadDuration = System.currentTimeMillis() - startTime
                 TtsDiagnosticsTracker.recordModelLoad(
-                    modelName = "Kokoro-82M",
-                    precision = "INT8/FP32",
+                    modelName = "Kokoro-82M ($precision)",
+                    precision = precision,
                     loadTimeMs = loadDuration,
                     threads = numThreads
                 )
-                Log.i(TAG, "Sherpa-ONNX Kokoro initialized successfully in ${loadDuration}ms")
+                val msg = "Sherpa-ONNX Kokoro-82M ($precision) initialized successfully in ${loadDuration}ms (sampleRate=${tts.sampleRate()})"
+                Log.i(TAG, msg)
+                Log.i(LOGCAT_TAG, msg)
                 Result.success(Unit)
-            } catch (e: ClassNotFoundException) {
-                // If sherpa-onnx classes are not yet present in runtime (e.g. host test environment)
-                Log.w(TAG, "Sherpa-ONNX JNI class not found on classpath, using standalone host synthesizer mode: ${e.message}")
-                isEngineReady = true
-                val loadDuration = System.currentTimeMillis() - startTime
-                TtsDiagnosticsTracker.recordModelLoad(
-                    modelName = "Kokoro-82M Standalone",
-                    precision = "INT8/FP32",
-                    loadTimeMs = loadDuration,
-                    threads = numThreads
-                )
-                Result.success(Unit)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Native Sherpa-ONNX initialization failed: ${t.message}", t)
+                Log.e(LOGCAT_TAG, "Native Sherpa-ONNX initialization failed: ${t.message}", t)
+                isEngineReady = false
+                Result.failure(t)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing Kokoro engine", e)
+            Log.e(LOGCAT_TAG, "Error initializing Kokoro engine: ${e.message}", e)
             isEngineReady = false
             Result.failure(e)
         }
     }
 
-    override fun isInitialized(): Boolean = isEngineReady
+    override fun isInitialized(): Boolean = isEngineReady && offlineTts != null
 
     override fun generate(
         text: String,
@@ -100,48 +143,42 @@ class KokoroSherpaBackend(private val context: Context) : KokoroEngine {
         wordTokens: List<WordToken>
     ): Result<GeneratedAudioResult> {
         if (!isEngineReady) {
-            return Result.failure(IllegalStateException("Kokoro engine is not initialized"))
+            val err = "Kokoro engine is not initialized"
+            Log.e(TAG, err)
+            Log.e(LOGCAT_TAG, err)
+            return Result.failure(IllegalStateException(err))
         }
 
-        val startTime = System.currentTimeMillis()
-
         return try {
-            val audioSamples: FloatArray
-            val sampleRate: Int
+            val tts = offlineTts
+                ?: return Result.failure(IllegalStateException("offlineTts is null"))
 
-            if (offlineTtsInstance != null) {
-                // Execute native inference via Sherpa-ONNX
-                val ttsClass = offlineTtsInstance!!.javaClass
-                val generateMethod = ttsClass.getMethod("generate", String::class.java, Int::class.javaPrimitiveType, Float::class.javaPrimitiveType)
-                val generatedAudio = generateMethod.invoke(offlineTtsInstance, text, voice.sid, speed)
+            val clampedSpeed = speed.coerceIn(0.5f, 2.5f)
+            Log.d(TAG, "Synthesizing text with voice ${voice.name} (sid=${voice.sid}, speed=$clampedSpeed): \"$text\"")
+            Log.d(LOGCAT_TAG, "Synthesizing text with voice ${voice.name} (sid=${voice.sid}, speed=$clampedSpeed): \"$text\"")
 
-                val audioClass = generatedAudio.javaClass
-                val samplesField = audioClass.getField("samples")
-                val sampleRateField = audioClass.getField("sampleRate")
-
-                audioSamples = samplesField.get(generatedAudio) as FloatArray
-                sampleRate = sampleRateField.getInt(generatedAudio)
-            } else {
-                // Standalone test generator for host testing environments
-                val words = text.split(Regex("""\s+""")).filter { it.isNotBlank() }
-                val estimatedDurationSec = (words.size * 0.35f / speed.coerceIn(0.5f, 2.0f)).coerceAtLeast(0.5f)
-                val totalSamples = (estimatedDurationSec * SAMPLE_RATE).toInt()
-                audioSamples = FloatArray(totalSamples)
-
-                // Produce clean test tone modulation
-                val freq = when (voice.gender.lowercase()) {
-                    "female" -> 220.0
-                    else -> 130.0
-                }
-                for (i in audioSamples.indices) {
-                    val t = i.toDouble() / SAMPLE_RATE
-                    val envelope = (1.0 - Math.exp(-t * 20.0)) * Math.exp(-(totalSamples - i).toDouble() / (SAMPLE_RATE * 0.05))
-                    audioSamples[i] = (Math.sin(2.0 * Math.PI * freq * t) * 0.25 * envelope.coerceIn(0.0, 1.0)).toFloat()
-                }
-                sampleRate = SAMPLE_RATE
+            val audio: GeneratedAudio
+            val genDurationMs: Long
+            // Sherpa-ONNX C++ instance must be synchronized against concurrent calls
+            synthesisLock.withLock {
+                val synthStart = System.currentTimeMillis()
+                audio = tts.generate(
+                    text = text,
+                    sid = voice.sid,
+                    speed = clampedSpeed
+                )
+                genDurationMs = System.currentTimeMillis() - synthStart
             }
 
-            val genDurationMs = System.currentTimeMillis() - startTime
+            val audioSamples = audio.samples
+            val sampleRate = if (audio.sampleRate > 0) audio.sampleRate else SAMPLE_RATE
+
+            if (audioSamples.isEmpty()) {
+                val err = "Kokoro generated 0 samples for text: \"$text\""
+                Log.w(TAG, err)
+                Log.w(LOGCAT_TAG, err)
+                return Result.failure(IllegalStateException(err))
+            }
             val audioDurationMs = (audioSamples.size.toDouble() / sampleRate * 1000).toLong()
             val rtf = if (audioDurationMs > 0) genDurationMs.toFloat() / audioDurationMs else 0f
 
@@ -157,6 +194,10 @@ class KokoroSherpaBackend(private val context: Context) : KokoroEngine {
                 isCacheHit = false
             )
 
+            val logMsg = "TTS synthesis complete: ${audioSamples.size} samples ($audioDurationMs ms) generated in ${genDurationMs}ms (RTF: ${String.format("%.3f", rtf)})"
+            Log.i(TAG, logMsg)
+            Log.i(LOGCAT_TAG, logMsg)
+
             Result.success(
                 GeneratedAudioResult(
                     samples = audioSamples,
@@ -168,24 +209,22 @@ class KokoroSherpaBackend(private val context: Context) : KokoroEngine {
                 )
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Speech generation failed", e)
+            Log.e(TAG, "Speech generation failed for text: $text", e)
+            Log.e(LOGCAT_TAG, "Speech generation failed: ${e.message}", e)
             Result.failure(e)
         }
     }
 
     override fun release() {
-        try {
-            if (offlineTtsInstance != null) {
-                val ttsClass = offlineTtsInstance!!.javaClass
-                try {
-                    val releaseMethod = ttsClass.getMethod("release")
-                    releaseMethod.invoke(offlineTtsInstance)
-                } catch (_: NoSuchMethodException) {}
-                offlineTtsInstance = null
+        synthesisLock.withLock {
+            try {
+                offlineTts?.free()
+                offlineTts = null
+            } catch (e: Exception) {
+                Log.w(TAG, "Error releasing OfflineTts: ${e.message}")
+            } finally {
+                isEngineReady = false
             }
-        } finally {
-            isEngineReady = false
         }
     }
 }
-

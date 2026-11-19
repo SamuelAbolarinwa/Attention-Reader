@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
@@ -133,7 +134,7 @@ fun KokoroAppNavHost(
         factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return ModelManagementViewModel(app.modelManager) as T
+                return ModelManagementViewModel(app) as T
             }
         }
     )
@@ -167,6 +168,12 @@ fun KokoroAppNavHost(
         }
     }
 
+    if (currentScreen !is Screen.Library) {
+        BackHandler {
+            currentScreen = Screen.Library
+        }
+    }
+
     Crossfade(targetState = currentScreen, label = "ScreenTransition") { screen ->
         when (screen) {
             is Screen.Library -> {
@@ -192,7 +199,8 @@ fun KokoroAppNavHost(
                                 app.documentRepository,
                                 app.progressiveQueue,
                                 app.playerEngine,
-                                app.preferences
+                                app.preferences,
+                                app
                             )
                             vm.loadDocument(docId)
                             return vm as T

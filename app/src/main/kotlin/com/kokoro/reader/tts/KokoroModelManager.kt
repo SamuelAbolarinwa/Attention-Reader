@@ -2,6 +2,7 @@ package com.kokoro.reader.tts
 
 import android.content.Context
 import android.os.StatFs
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +14,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 class KokoroModelManager(private val context: Context) {
+
+    companion object {
+        private const val TAG = "KokoroModelManager"
+    }
 
     private val modelsRoot = File(context.filesDir, "kokoro_models").apply { mkdirs() }
 
@@ -28,21 +33,21 @@ class KokoroModelManager(private val context: Context) {
 
     fun isModelInstalled(variantId: String): Boolean {
         val modelDir = getModelDir(variantId)
-        val variant = KokoroModelCatalog.getVariant(variantId)
-
         if (!modelDir.exists() || !modelDir.isDirectory) return false
 
-        // Check required files
-        val requiredFiles = listOf("model.onnx", "voices.bin", "tokens.txt")
-        for (f in requiredFiles) {
-            val file = File(modelDir, f)
-            if (!file.exists() || file.length() < 100) return false
-        }
-        return true
+        val hasOnnx = (File(modelDir, "model.int8.onnx").exists() && File(modelDir, "model.int8.onnx").length() > 10_000_000L) ||
+                (File(modelDir, "model.onnx").exists() && File(modelDir, "model.onnx").length() > 10_000_000L)
+        val hasVoices = File(modelDir, "voices.bin").exists() && File(modelDir, "voices.bin").length() > 1_000_000L
+        val hasTokens = File(modelDir, "tokens.txt").exists() && File(modelDir, "tokens.txt").length() > 100L
+
+        return hasOnnx && hasVoices && hasTokens
     }
 
     fun getInstalledModels(): List<KokoroModelVariant> {
-        return KokoroModelCatalog.ALL_VARIANTS.filter { isModelInstalled(it.id) }
+        // Return installed models; prioritize INT8 fast model if installed
+        return KokoroModelCatalog.ALL_VARIANTS
+            .filter { isModelInstalled(it.id) }
+            .sortedBy { if (it.precision == "INT8") 0 else 1 }
     }
 
     fun getAvailableStorageBytes(): Long {
@@ -52,7 +57,9 @@ class KokoroModelManager(private val context: Context) {
 
     suspend fun downloadModel(variantId: String): Result<File> = withContext(Dispatchers.IO) {
         val variant = KokoroModelCatalog.getVariant(variantId)
-        val targetDir = getModelDir(variantId).apply { mkdirs() }
+        val finalTargetDir = getModelDir(variantId)
+        // Use a staging directory for atomic installation so existing working models are never corrupted
+        val stagingDir = File(modelsRoot, "${variantId}_staging").apply { mkdirs() }
 
         isCancelled = false
 
@@ -77,16 +84,23 @@ class KokoroModelManager(private val context: Context) {
                     return@withContext Result.failure(InterruptedException("Download was cancelled by user."))
                 }
 
-                val destFile = File(targetDir, fileEntry.relativePath)
+                val destFile = File(stagingDir, fileEntry.relativePath)
                 destFile.parentFile?.mkdirs()
 
-                // If file is already completely downloaded, reuse it
+                // If already downloaded in final dir or staging, reuse
+                val existingInFinal = File(finalTargetDir, fileEntry.relativePath)
+                if (existingInFinal.exists() && existingInFinal.length() >= fileEntry.expectedSizeBytes * 0.95) {
+                    existingInFinal.copyTo(destFile, overwrite = true)
+                    totalBytesDownloaded += destFile.length()
+                    continue
+                }
+
                 if (destFile.exists() && destFile.length() >= fileEntry.expectedSizeBytes * 0.95) {
                     totalBytesDownloaded += destFile.length()
                     continue
                 }
 
-                val tempFile = File(targetDir, "${fileEntry.relativePath}.tmp")
+                val tempFile = File(stagingDir, "${fileEntry.relativePath}.tmp")
                 _downloadProgress.value = ModelDownloadProgress(
                     modelId = variantId,
                     currentFileName = fileEntry.relativePath,
@@ -99,6 +113,7 @@ class KokoroModelManager(private val context: Context) {
                     urlStr = fileEntry.downloadUrl,
                     tempFile = tempFile,
                     destFile = destFile,
+                    expectedSize = fileEntry.expectedSizeBytes,
                     onProgress = { bytesInFile ->
                         if (isCancelled) throw InterruptedException("Download cancelled.")
                         val currentTotal = totalBytesDownloaded + bytesInFile
@@ -116,6 +131,21 @@ class KokoroModelManager(private val context: Context) {
                 totalBytesDownloaded += destFile.length()
             }
 
+            // Verify all required files exist and are valid before committing to final targetDir
+            for (fileEntry in variant.files) {
+                val downloadedFile = File(stagingDir, fileEntry.relativePath)
+                if (!downloadedFile.exists() || downloadedFile.length() < fileEntry.expectedSizeBytes * 0.90) {
+                    throw IllegalStateException("Downloaded file ${fileEntry.relativePath} is incomplete (${downloadedFile.length()} vs expected ${fileEntry.expectedSizeBytes})")
+                }
+            }
+
+            // Atomic commit: move staging directory files into final target directory
+            finalTargetDir.mkdirs()
+            stagingDir.listFiles()?.forEach { file ->
+                file.copyRecursively(File(finalTargetDir, file.name), overwrite = true)
+            }
+            stagingDir.deleteRecursively()
+
             _downloadProgress.value = ModelDownloadProgress(
                 modelId = variantId,
                 bytesDownloaded = totalExpectedBytes,
@@ -124,8 +154,10 @@ class KokoroModelManager(private val context: Context) {
                 isComplete = true
             )
 
-            Result.success(targetDir)
+            Log.i(TAG, "Model $variantId successfully installed into ${finalTargetDir.absolutePath}")
+            Result.success(finalTargetDir)
         } catch (e: Exception) {
+            Log.e(TAG, "Download failed for model $variantId: ${e.message}", e)
             _downloadProgress.value = ModelDownloadProgress(
                 modelId = variantId,
                 errorMessage = e.localizedMessage ?: "Download failed"
@@ -138,42 +170,60 @@ class KokoroModelManager(private val context: Context) {
         urlStr: String,
         tempFile: File,
         destFile: File,
-        onProgress: (Long) -> Unit
+        expectedSize: Long,
+        onProgress: (Long) -> Unit,
+        redirectCount: Int = 0
     ) {
+        if (redirectCount > 6) {
+            throw IllegalStateException("Too many redirects while downloading $urlStr")
+        }
+
         var connection: HttpURLConnection? = null
         try {
             val url = URL(urlStr)
             connection = url.openConnection() as HttpURLConnection
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 30000
-            connection.readTimeout = 30000
+            connection.readTimeout = 60000
+
+            // Check if we can resume partial download
+            val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
+            val isResuming = existingBytes > 0 && existingBytes < expectedSize
+            if (isResuming) {
+                connection.setRequestProperty("Range", "bytes=$existingBytes-")
+            }
+
             connection.connect()
 
             val responseCode = connection.responseCode
-            // Handle redirects explicitly if needed
-            if (responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
-                responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
-                responseCode == 307 || responseCode == 308) {
+            // Follow redirects manually if needed
+            if (responseCode in listOf(HttpURLConnection.HTTP_MOVED_PERM, HttpURLConnection.HTTP_MOVED_TEMP, 307, 308)) {
                 val newUrl = connection.getHeaderField("Location")
-                return downloadFileWithProgress(newUrl, tempFile, destFile, onProgress)
+                if (!newUrl.isNullOrBlank()) {
+                    connection.disconnect()
+                    return downloadFileWithProgress(newUrl, tempFile, destFile, expectedSize, onProgress, redirectCount + 1)
+                }
             }
 
-            if (responseCode !in 200..299) {
+            val isPartial = (responseCode == HttpURLConnection.HTTP_PARTIAL)
+            if (responseCode !in 200..299 && !isPartial) {
                 throw IllegalStateException("HTTP server returned error code $responseCode for $urlStr")
             }
 
+            val append = isPartial && isResuming
+            var totalFileBytes = if (append) existingBytes else 0L
+
             connection.inputStream.use { input ->
-                FileOutputStream(tempFile).use { output ->
-                    val buffer = ByteArray(32 * 1024)
+                FileOutputStream(tempFile, append).use { output ->
+                    val buffer = ByteArray(64 * 1024)
                     var bytesRead: Int
-                    var totalFileBytes = 0L
                     var lastUpdate = System.currentTimeMillis()
 
                     while (input.read(buffer).also { bytesRead = it } != -1) {
                         output.write(buffer, 0, bytesRead)
                         totalFileBytes += bytesRead
                         val now = System.currentTimeMillis()
-                        if (now - lastUpdate > 200) {
+                        if (now - lastUpdate > 150) {
                             onProgress(totalFileBytes)
                             lastUpdate = now
                         }
@@ -187,7 +237,9 @@ class KokoroModelManager(private val context: Context) {
                 tempFile.delete()
             }
         } finally {
-            connection?.disconnect()
+            try {
+                connection?.disconnect()
+            } catch (_: Exception) {}
         }
     }
 
@@ -204,4 +256,3 @@ class KokoroModelManager(private val context: Context) {
         }
     }
 }
-

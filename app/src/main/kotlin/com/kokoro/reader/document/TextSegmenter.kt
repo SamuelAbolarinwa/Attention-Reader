@@ -109,6 +109,59 @@ object TextSegmenter {
         return sentences.filter { it.isNotBlank() }
     }
 
+    /**
+     * Splits long sentences at natural clause boundaries (commas, colons, semicolons, dashes)
+     * so that chunks stay within target word limits for fast initial synthesis and smooth streaming.
+     */
+    private fun splitLongSentence(sentence: String, maxWords: Int): List<String> {
+        val words = sentence.trim().split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (words.size <= maxWords) return listOf(sentence.trim())
+
+        val result = mutableListOf<String>()
+        var remaining = sentence.trim()
+
+        while (remaining.isNotBlank()) {
+            val remWords = remaining.split(Regex("""\s+""")).filter { it.isNotBlank() }
+            if (remWords.size <= maxWords) {
+                result.add(remaining.trim())
+                break
+            }
+
+            val minWords = (maxWords / 2).coerceAtLeast(4)
+            var currentWordCount = 0
+            var charIdx = 0
+            var bestPunctIdx = -1
+
+            while (charIdx < remaining.length) {
+                val c = remaining[charIdx]
+                if (c.isWhitespace() && charIdx > 0 && !remaining[charIdx - 1].isWhitespace()) {
+                    currentWordCount++
+                    if (currentWordCount >= maxWords) {
+                        break
+                    }
+                }
+                if ((c == ',' || c == ';' || c == ':' || c == '—' || c == '-') && currentWordCount in minWords..maxWords) {
+                    bestPunctIdx = charIdx + 1
+                }
+                charIdx++
+            }
+
+            val splitIndex = if (bestPunctIdx != -1) {
+                bestPunctIdx
+            } else {
+                charIdx
+            }
+
+            val part = remaining.substring(0, splitIndex).trim()
+            if (part.isNotBlank()) {
+                result.add(part)
+            }
+            remaining = remaining.substring(splitIndex).trim()
+        }
+
+        return result.filter { it.isNotBlank() }
+    }
+
     private fun createAdaptiveChunks(sentences: List<String>, isFirstChunk: Boolean): List<List<String>> {
         if (sentences.isEmpty()) return emptyList()
 
@@ -117,22 +170,35 @@ object TextSegmenter {
         var currentWordCount = 0
 
         // Target word counts:
-        // First chunk: 20 - 45 words for ultra-fast time-to-first-audio (2-5 seconds)
-        // Subsequent chunks: 50 - 90 words for optimal sustained inference efficiency
-        var targetWordLimit = if (isFirstChunk) 35 else 75
+        // First chunk of document: 10 - 14 words for ultra-fast time-to-first-audio (2-4 seconds)
+        // Subsequent chunks: 25 - 35 words for optimal sustained inference efficiency
+        var isCurrentFirst = isFirstChunk
+        var targetWordLimit = if (isCurrentFirst) 14 else 35
 
         for (sentence in sentences) {
-            val wordsInSentence = sentence.split(Regex("""\s+""")).count { it.isNotBlank() }
+            val clauses = splitLongSentence(sentence, targetWordLimit)
+            for (clause in clauses) {
+                val wordsInClause = clause.split(Regex("""\s+""")).count { it.isNotBlank() }
 
-            if (currentChunk.isNotEmpty() && (currentWordCount + wordsInSentence > targetWordLimit)) {
-                chunks.add(currentChunk.toList())
-                currentChunk = mutableListOf()
-                currentWordCount = 0
-                targetWordLimit = 75 // Subsequent chunks use standard target
+                if (currentChunk.isNotEmpty() && (currentWordCount + wordsInClause > targetWordLimit)) {
+                    chunks.add(currentChunk.toList())
+                    currentChunk = mutableListOf()
+                    currentWordCount = 0
+                    isCurrentFirst = false
+                    targetWordLimit = 35
+                }
+
+                currentChunk.add(clause)
+                currentWordCount += wordsInClause
+
+                if (isCurrentFirst && currentWordCount >= 8) {
+                    chunks.add(currentChunk.toList())
+                    currentChunk = mutableListOf()
+                    currentWordCount = 0
+                    isCurrentFirst = false
+                    targetWordLimit = 35
+                }
             }
-
-            currentChunk.add(sentence)
-            currentWordCount += wordsInSentence
         }
 
         if (currentChunk.isNotEmpty()) {

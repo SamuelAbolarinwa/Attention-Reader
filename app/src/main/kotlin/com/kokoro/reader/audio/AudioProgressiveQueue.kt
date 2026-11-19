@@ -10,8 +10,10 @@ import com.kokoro.reader.tts.TimingExtractor
 import com.kokoro.reader.tts.TtsDiagnosticsTracker
 import com.kokoro.reader.tts.WordTiming
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,7 +61,13 @@ class AudioProgressiveQueue(
     // Prefetched ready chunks in memory: segmentIndex -> ReadyAudioChunk
     private val readyChunks = ConcurrentHashMap<Int, ReadyAudioChunk>()
 
-    private var synthesisJob: Job? = null
+    // In-flight deduplication: segmentIndex -> Deferred
+    private val inFlightJobs = ConcurrentHashMap<Int, Deferred<ReadyAudioChunk?>>()
+
+    private var playbackJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var prewarmJob: Job? = null
+
     private val _isBuffering = MutableStateFlow(false)
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
 
@@ -84,7 +92,6 @@ class AudioProgressiveQueue(
         speed: Float = 1.0f
     ) {
         if (currentDocumentId == documentId && segments == documentSegments) {
-            // Already prepared, just update position if needed
             activeSegmentIndex = startIndex.coerceIn(0, maxOf(0, segments.size - 1))
             return
         }
@@ -98,6 +105,19 @@ class AudioProgressiveQueue(
 
         if (segments.isNotEmpty()) {
             _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
+
+            // PRE-WARM: Pre-synthesize initial segment in background so tapping Play has 0ms delay!
+            prewarmJob?.cancel()
+            prewarmJob = scope.launch {
+                Log.i(TAG, "Prewarming segment $activeSegmentIndex on document load...")
+                val firstChunk = getOrSynthesizeSegment(activeSegmentIndex)
+                if (firstChunk != null && activeSegmentIndex + 1 < segments.size) {
+                    val nextChunk = getOrSynthesizeSegment(activeSegmentIndex + 1)
+                    if (nextChunk != null) {
+                        playerEngine.prepareNextChunk(nextChunk.pcmBytes, activeSegmentIndex + 1, nextChunk.durationMs)
+                    }
+                }
+            }
         }
     }
 
@@ -108,15 +128,14 @@ class AudioProgressiveQueue(
         _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
         onSegmentChanged?.invoke(activeSegmentIndex)
 
-        synthesisJob?.cancel()
-        synthesisJob = scope.launch {
+        playbackJob?.cancel()
+        playbackJob = scope.launch {
             val playStartTime = System.currentTimeMillis()
 
-            // Check if chunk is ready in memory
             var chunk = readyChunks[activeSegmentIndex]
             if (chunk == null) {
                 _isBuffering.value = true
-                chunk = loadOrSynthesizeSegment(activeSegmentIndex)
+                chunk = getOrSynthesizeSegment(activeSegmentIndex)
                 _isBuffering.value = false
             }
 
@@ -134,6 +153,11 @@ class AudioProgressiveQueue(
                     durationMs = chunk.durationMs
                 )
 
+                // Prime next segment if already present
+                readyChunks[activeSegmentIndex + 1]?.let { next ->
+                    playerEngine.prepareNextChunk(next.pcmBytes, activeSegmentIndex + 1, next.durationMs)
+                }
+
                 // Start prefetching upcoming segments in background
                 startPrefetchPipeline()
             } else {
@@ -144,8 +168,9 @@ class AudioProgressiveQueue(
 
     fun pause() {
         playerEngine.pause()
-        // Stop background prefetching to save battery while paused
-        synthesisJob?.cancel()
+        // Stop background prefetching to save CPU and battery while paused
+        prefetchJob?.cancel()
+        playbackJob?.cancel()
     }
 
     fun resume() {
@@ -154,9 +179,13 @@ class AudioProgressiveQueue(
     }
 
     fun stop() {
-        synthesisJob?.cancel()
+        playbackJob?.cancel()
+        prefetchJob?.cancel()
+        prewarmJob?.cancel()
         playerEngine.stop()
+        playerEngine.clearPreparedTrack()
         readyChunks.clear()
+        inFlightJobs.clear()
         _isBuffering.value = false
         cacheManager.setCurrentlyPlayingKey(null)
     }
@@ -172,8 +201,9 @@ class AudioProgressiveQueue(
         _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
         onSegmentChanged?.invoke(activeSegmentIndex)
 
-        // Cancel outdated in-flight jobs and start playback for new target
-        synthesisJob?.cancel()
+        playerEngine.clearPreparedTrack()
+        prefetchJob?.cancel()
+        playbackJob?.cancel()
         play(targetIndex)
     }
 
@@ -185,11 +215,17 @@ class AudioProgressiveQueue(
     fun setVoice(voice: KokoroVoice) {
         if (currentVoice.id == voice.id) return
         currentVoice = voice
-        // Discard precomputed in-memory chunks of old voice
         readyChunks.clear()
-        // If playing, restart current segment with new voice
+        inFlightJobs.clear()
+        playerEngine.clearPreparedTrack()
+
         if (playerEngine.playbackState.value is AudioPlaybackState.Playing) {
             play(activeSegmentIndex)
+        } else if (segments.isNotEmpty()) {
+            prewarmJob?.cancel()
+            prewarmJob = scope.launch {
+                getOrSynthesizeSegment(activeSegmentIndex)
+            }
         }
     }
 
@@ -203,7 +239,7 @@ class AudioProgressiveQueue(
             var nextChunk = readyChunks[nextIndex]
             if (nextChunk == null) {
                 _isBuffering.value = true
-                nextChunk = loadOrSynthesizeSegment(nextIndex)
+                nextChunk = getOrSynthesizeSegment(nextIndex)
                 _isBuffering.value = false
             }
 
@@ -221,6 +257,11 @@ class AudioProgressiveQueue(
                 // Evict older finished chunks from memory cache (keep max 3 past chunks)
                 readyChunks.keys.filter { it < nextIndex - 3 }.forEach { readyChunks.remove(it) }
 
+                // Prime the chunk after next into playerEngine ahead of time
+                readyChunks[nextIndex + 1]?.let { afterNext ->
+                    playerEngine.prepareNextChunk(afterNext.pcmBytes, nextIndex + 1, afterNext.durationMs)
+                }
+
                 startPrefetchPipeline()
             }
         } else {
@@ -230,11 +271,10 @@ class AudioProgressiveQueue(
     }
 
     private fun startPrefetchPipeline() {
-        synthesisJob?.cancel()
-        synthesisJob = scope.launch {
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
             var lookaheadIndex = activeSegmentIndex + 1
             while (isActive && lookaheadIndex < segments.size) {
-                // Compute current total buffered duration in seconds ahead of active segment
                 val bufferedMs = readyChunks.entries
                     .filter { it.key > activeSegmentIndex }
                     .sumOf { it.value.durationMs }
@@ -242,15 +282,14 @@ class AudioProgressiveQueue(
                 TtsDiagnosticsTracker.updateBufferDuration(bufferedSec)
 
                 if (bufferedSec >= DEFAULT_TARGET_BUFFER_SEC) {
-                    // Buffer target met (e.g. 25-30s buffered), sleep and check periodically
-                    delay(1500)
+                    delay(1000)
                     continue
                 }
 
                 if (!readyChunks.containsKey(lookaheadIndex)) {
-                    val chunk = loadOrSynthesizeSegment(lookaheadIndex)
-                    if (chunk != null) {
-                        readyChunks[lookaheadIndex] = chunk
+                    val chunk = getOrSynthesizeSegment(lookaheadIndex)
+                    if (chunk != null && lookaheadIndex == activeSegmentIndex + 1) {
+                        playerEngine.prepareNextChunk(chunk.pcmBytes, lookaheadIndex, chunk.durationMs)
                     }
                 }
                 lookaheadIndex++
@@ -258,9 +297,46 @@ class AudioProgressiveQueue(
         }
     }
 
+    /**
+     * Deduplicates in-flight synthesis jobs so that prefetching and playback never compete
+     * or double-synthesize the same segment.
+     */
+    private suspend fun getOrSynthesizeSegment(index: Int): ReadyAudioChunk? {
+        if (index !in segments.indices) return null
+        readyChunks[index]?.let { return it }
+
+        val deferred = queueMutex.withLock {
+            readyChunks[index]?.let { return it }
+            inFlightJobs.getOrPut(index) {
+                scope.async(Dispatchers.Default) {
+                    try {
+                        loadOrSynthesizeSegment(index)
+                    } finally {
+                        queueMutex.withLock { inFlightJobs.remove(index) }
+                    }
+                }
+            }
+        }
+
+        return deferred.await()
+    }
+
     private suspend fun loadOrSynthesizeSegment(index: Int): ReadyAudioChunk? = withContext(Dispatchers.Default) {
         if (index !in segments.indices) return@withContext null
         val segment = segments[index]
+
+        // Ensure TTS engine is initialized
+        if (!ttsEngine.isInitialized()) {
+            val app = context.applicationContext as? com.kokoro.reader.KokoroReaderApp
+            val initialized = app?.ensureTtsInitialized() ?: false
+            if (!initialized) {
+                val err = "Kokoro TTS engine is not initialized. Ensure a model is downloaded in Model Manager."
+                Log.e(TAG, err)
+                Log.e("ProgressiveQueue", err)
+                Log.e("KokoroTTS", err)
+                return@withContext null
+            }
+        }
 
         // 1. Check persistent disk cache first
         val cached = cacheManager.getCachedAudio(
@@ -288,17 +364,28 @@ class AudioProgressiveQueue(
                     isFromCache = true
                 )
                 readyChunks[index] = chunk
+                Log.i("ProgressiveQueue", "Segment $index loaded from cache (${cached.durationMs}ms)")
                 return@withContext chunk
             }
         }
 
         // 2. Synthesize using Kokoro TTS
+        val speechText = segment.normalizedText.ifBlank { segment.text }
+        Log.i("ProgressiveQueue", "Synthesizing segment $index with voice ${currentVoice.name}: \"$speechText\"")
         val genResult = ttsEngine.generate(
-            text = segment.normalizedText.ifBlank { segment.text },
+            text = speechText,
             voice = currentVoice,
             speed = currentSpeed,
             wordTokens = segment.wordTokens
-        ).getOrNull()
+        ).fold(
+            onSuccess = { it },
+            onFailure = { err ->
+                Log.e(TAG, "TTS synthesis failed for segment $index: ${err.message}", err)
+                Log.e("ProgressiveQueue", "TTS synthesis failed for segment $index: ${err.message}")
+                Log.e("KokoroTTS", "TTS synthesis failed for segment $index: ${err.message}")
+                null
+            }
+        )
 
         if (genResult != null) {
             val pcmBytes = genResult.pcm16Bytes
@@ -321,10 +408,10 @@ class AudioProgressiveQueue(
                 isFromCache = false
             )
             readyChunks[index] = chunk
+            Log.i("ProgressiveQueue", "Segment $index synthesized and ready (${genResult.durationMs}ms, RTF=${String.format("%.3f", genResult.rtf)})")
             return@withContext chunk
         }
 
         null
     }
 }
-

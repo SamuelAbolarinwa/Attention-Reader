@@ -31,6 +31,11 @@ class AudioPlayerEngine(private val context: Context) {
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var audioTrack: AudioTrack? = null
+    private var nextAudioTrack: AudioTrack? = null
+    private var nextSegmentIndex: Int = -1
+    private var nextSegmentDurationMs: Long = 0L
+    private var nextPcmFrames: Int = 0
+
     private var audioFocusRequest: AudioFocusRequest? = null
 
     private val _playbackState = MutableStateFlow<AudioPlaybackState>(AudioPlaybackState.Idle)
@@ -81,6 +86,70 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
+    fun prepareNextChunk(
+        pcm16Bytes: ByteArray,
+        segmentIndex: Int,
+        durationMs: Long
+    ) {
+        try {
+            // Release any previously prepared track if it was for a different segment
+            if (nextAudioTrack != null && nextSegmentIndex == segmentIndex) {
+                return // Already primed for this segment
+            }
+            clearPreparedTrack()
+
+            val minBufferSize = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                android.media.AudioFormat.CHANNEL_OUT_MONO,
+                android.media.AudioFormat.ENCODING_PCM_16BIT
+            )
+            val bufferSize = maxOf(minBufferSize, pcm16Bytes.size)
+
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+
+            val audioFormat = android.media.AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferSize)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            track.setVolume(1.0f)
+            val writeResult = track.write(pcm16Bytes, 0, pcm16Bytes.size)
+            if (writeResult >= 0) {
+                nextAudioTrack = track
+                nextSegmentIndex = segmentIndex
+                nextSegmentDurationMs = durationMs
+                nextPcmFrames = pcm16Bytes.size / 2
+                Log.d(TAG, "Pre-warmed next AudioTrack for segment $segmentIndex ($durationMs ms)")
+            } else {
+                track.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not pre-warm next AudioTrack: ${e.message}")
+        }
+    }
+
+    fun clearPreparedTrack() {
+        try {
+            nextAudioTrack?.stop()
+            nextAudioTrack?.release()
+        } catch (_: Exception) {}
+        nextAudioTrack = null
+        nextSegmentIndex = -1
+        nextSegmentDurationMs = 0L
+        nextPcmFrames = 0
+    }
+
     fun playPcmChunk(
         pcm16Bytes: ByteArray,
         segmentIndex: Int,
@@ -90,6 +159,33 @@ class AudioPlayerEngine(private val context: Context) {
         if (!requestAudioFocus()) {
             _playbackState.value = AudioPlaybackState.Error("Could not gain audio focus.")
             return
+        }
+
+        // Check if this exact chunk was already pre-buffered and primed
+        val preparedTrack = nextAudioTrack
+        val isPreparedMatch = preparedTrack != null && nextSegmentIndex == segmentIndex && startOffsetMs == 0L
+
+        if (isPreparedMatch) {
+            nextAudioTrack = null
+            stopCurrentTrack()
+
+            currentSegmentIndex = segmentIndex
+            currentSegmentDurationMs = durationMs
+            audioTrack = preparedTrack
+
+            try {
+                audioTrack!!.play()
+                if (playbackSpeed != 1.0f) {
+                    setSpeedInternal(playbackSpeed)
+                }
+                Log.i(TAG, "AudioTrack playing (zero-latency pre-warmed): segment $segmentIndex (${durationMs}ms)")
+                Log.i("KokoroTTS", "AudioTrack playing (zero-latency pre-warmed): segment $segmentIndex (${durationMs}ms)")
+                _playbackState.value = AudioPlaybackState.Playing(segmentIndex, 0L, durationMs)
+                startPositionTracking(nextPcmFrames)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to start pre-warmed track, falling back to fresh creation: ${e.message}")
+            }
         }
 
         stopCurrentTrack()
@@ -123,15 +219,17 @@ class AudioPlayerEngine(private val context: Context) {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
 
+            audioTrack!!.setVolume(1.0f)
+
             // Write PCM audio data into buffer
             val writeResult = audioTrack!!.write(pcm16Bytes, 0, pcm16Bytes.size)
             if (writeResult < 0) {
-                _playbackState.value = AudioPlaybackState.Error("AudioTrack write error: $writeResult")
+                val err = "AudioTrack write error: $writeResult"
+                Log.e(TAG, err)
+                Log.e("KokoroTTS", err)
+                _playbackState.value = AudioPlaybackState.Error(err)
                 return
             }
-
-            // Apply pitch-preserving speed
-            setSpeedInternal(playbackSpeed)
 
             // Seek within chunk if offset requested
             if (startOffsetMs > 0) {
@@ -140,11 +238,20 @@ class AudioPlayerEngine(private val context: Context) {
             }
 
             audioTrack!!.play()
+
+            // Apply pitch-preserving speed after track starts playing
+            if (playbackSpeed != 1.0f) {
+                setSpeedInternal(playbackSpeed)
+            }
+
+            Log.i(TAG, "AudioTrack playing: segment $segmentIndex, ${pcm16Bytes.size} bytes (${durationMs}ms)")
+            Log.i("KokoroTTS", "AudioTrack playing: segment $segmentIndex, ${pcm16Bytes.size} bytes (${durationMs}ms)")
             _playbackState.value = AudioPlaybackState.Playing(segmentIndex, startOffsetMs, durationMs)
 
             startPositionTracking(pcm16Bytes.size / 2)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start AudioTrack playback", e)
+            Log.e("KokoroTTS", "Failed to start AudioTrack playback: ${e.message}", e)
             _playbackState.value = AudioPlaybackState.Error("Audio playback error: ${e.message}")
         }
     }
@@ -206,6 +313,7 @@ class AudioPlayerEngine(private val context: Context) {
     }
 
     fun stop() {
+        clearPreparedTrack()
         stopCurrentTrack()
         abandonAudioFocus()
         _playbackState.value = AudioPlaybackState.Stopped
@@ -230,6 +338,7 @@ class AudioPlayerEngine(private val context: Context) {
     }
 
     fun seekTo(positionMs: Long) {
+        clearPreparedTrack()
         val track = audioTrack ?: return
         val targetFrame = ((positionMs / 1000.0) * SAMPLE_RATE).toInt()
         val totalFrames = track.bufferSizeInFrames

@@ -55,12 +55,19 @@ class AudioPlayerEngine(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     var onSegmentCompleted: (() -> Unit)? = null
+    var onAudioFocusPaused: (() -> Unit)? = null
+
+    @Volatile
+    private var streamTrack: AudioTrack? = null
+    private val streamLock = Any()
 
     private var isNoisyReceiverRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY received — pausing playback")
                 pause()
+                onAudioFocusPaused?.invoke()
             }
         }
     }
@@ -401,18 +408,164 @@ class AudioPlayerEngine(private val context: Context) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 pause()
+                onAudioFocusPaused?.invoke()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 audioTrack?.setVolume(0.3f)
+                streamTrack?.setVolume(0.3f)
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 audioTrack?.setVolume(1.0f)
+                streamTrack?.setVolume(1.0f)
             }
+        }
+    }
+
+    /**
+     * Starts a continuous MODE_STREAM AudioTrack for genuine zero-gap Phonon streaming.
+     */
+    fun startStreamingSession(speed: Float = playbackSpeed): Boolean {
+        if (!requestAudioFocus()) {
+            _playbackState.value = AudioPlaybackState.Error("Could not gain audio focus.")
+            return false
+        }
+
+        stopCurrentTrack()
+        clearPreparedTrack()
+        stopStream()
+
+        playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+
+        synchronized(streamLock) {
+            try {
+                val minBuf = AudioTrack.getMinBufferSize(
+                    SAMPLE_RATE,
+                    android.media.AudioFormat.CHANNEL_OUT_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_FLOAT
+                )
+                // ~1.5 seconds float buffer for smooth hardware output
+                val bufferSize = maxOf(minBuf, SAMPLE_RATE * 4 * 3 / 2)
+
+                val audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+
+                val audioFormat = android.media.AudioFormat.Builder()
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+                    .build()
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(audioAttributes)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                track.setVolume(1.0f)
+                track.play()
+                if (playbackSpeed != 1.0f) {
+                    applySpeedToTrack(track, playbackSpeed)
+                }
+                streamTrack = track
+                Log.i(TAG, "Started MODE_STREAM AudioTrack (24kHz float mono, buffer=$bufferSize bytes, speed=${playbackSpeed}x)")
+                return true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start streaming AudioTrack: ${e.message}", e)
+                return false
+            }
+        }
+    }
+
+    fun writeStreamFloatPcm(samples: FloatArray): Int {
+        val track = streamTrack ?: return -1
+        if (samples.isEmpty()) return 0
+        return try {
+            track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+        } catch (e: Exception) {
+            Log.w(TAG, "writeStreamFloatPcm error: ${e.message}")
+            -1
+        }
+    }
+
+    fun getStreamPlaybackHeadFrames(): Long {
+        val track = streamTrack ?: return 0L
+        return try {
+            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun pauseStream() {
+        synchronized(streamLock) {
+            try {
+                streamTrack?.let {
+                    if (it.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        it.pause()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "pauseStream error: ${e.message}")
+            }
+        }
+    }
+
+    fun resumeStream(): Boolean {
+        if (!requestAudioFocus()) return false
+        synchronized(streamLock) {
+            try {
+                streamTrack?.let {
+                    if (it.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                        it.play()
+                        return true
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "resumeStream error: ${e.message}")
+            }
+            return false
+        }
+    }
+
+    fun setStreamSpeed(speed: Float) {
+        playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+        setSpeedInternal(playbackSpeed)
+        synchronized(streamLock) {
+            streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
+        }
+    }
+
+    private fun applySpeedToTrack(track: AudioTrack, speed: Float) {
+        try {
+            val params = PlaybackParams()
+            params.speed = speed
+            params.pitch = 1.0f
+            track.playbackParams = params
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not set playback speed: ${e.message}")
+        }
+    }
+
+    fun stopStream() {
+        synchronized(streamLock) {
+            try {
+                streamTrack?.let {
+                    it.pause()
+                    it.flush()
+                    it.stop()
+                    it.release()
+                }
+            } catch (_: Exception) {}
+            streamTrack = null
         }
     }
 
     fun release() {
         stop()
+        stopStream()
         unregisterNoisyReceiver()
     }
 }

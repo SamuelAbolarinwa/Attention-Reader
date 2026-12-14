@@ -19,7 +19,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
+            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
         }
     }
 
@@ -101,8 +101,9 @@ dependencies {
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.ui)
 
-    // Local Native & Parsers (Sherpa-ONNX & PdfBox)
-    implementation(fileTree("libs") { include("*.aar", "*.jar") })
+    // Local Parsers (PdfBox) & Phonon FFI via JNA
+    implementation(fileTree("libs") { include("pdfbox-android-*.aar", "*.jar") })
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
 
     // Unit Testing
     testImplementation(libs.junit)

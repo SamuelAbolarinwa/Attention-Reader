@@ -66,7 +66,7 @@ fun ModelManagementScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Kokoro Model Manager") },
+                title = { Text("Phonon 31M Model Manager") },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -179,7 +179,7 @@ fun ModelManagementScreen(
             }
 
             Text(
-                text = "Available Kokoro-82M Weights",
+                text = "Available Phonon 31M Weights",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -207,7 +207,7 @@ fun ModelManagementScreen(
                 AlertDialog(
                     onDismissRequest = { modelToDelete = null },
                     title = { Text("Delete Model?") },
-                    text = { Text("Are you sure you want to delete these Kokoro model weights? You will need to download them again for offline speech generation.") },
+                    text = { Text("Are you sure you want to delete these Phonon model weights? You will need to download them again for offline speech generation.") },
                     confirmButton = {
                         TextButton(onClick = {
                             viewModel.deleteModel(variantId)

@@ -50,21 +50,23 @@ class KokoroMedia3Player(
         val state = coordinator.playbackState.value
         val isPlaying = state is AudioPlaybackState.Playing
         val isPaused = state is AudioPlaybackState.Paused
-        val isBuffering = state is AudioPlaybackState.Buffering || state is AudioPlaybackState.Preparing
+        val isBuffering = state is AudioPlaybackState.Buffering ||
+            state is AudioPlaybackState.Preparing ||
+            state is AudioPlaybackState.LoadingModel
 
         val playerState = when {
             isPlaying || isPaused -> Player.STATE_READY
             isBuffering -> Player.STATE_BUFFERING
-            state is AudioPlaybackState.Stopped -> Player.STATE_ENDED
+            state is AudioPlaybackState.Stopped || state is AudioPlaybackState.Completed -> Player.STATE_ENDED
             else -> Player.STATE_IDLE
         }
 
-        val title = coordinator.documentTitle.value.ifBlank { "Kokoro Reader" }
+        val title = coordinator.documentTitle.value.ifBlank { "Personal Reader" }
         val voiceName = coordinator.currentVoice.name
 
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
-            .setArtist("Kokoro Reader • $voiceName")
+            .setArtist("Personal Reader • $voiceName")
             .build()
 
         val mediaItem = MediaItem.Builder()
@@ -137,3 +139,4 @@ class KokoroMedia3Player(
         return Futures.immediateVoidFuture()
     }
 }
+

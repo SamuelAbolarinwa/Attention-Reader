@@ -9,32 +9,30 @@ import org.junit.Test
 class KokoroEngineTest {
 
     @Test
-    fun testAllVoicesAvailable() {
-        val requiredVoices = listOf(
-            "af_heart",
-            "af_bella",
-            "af_nicole",
-            "bf_emma",
-            "bm_fable",
-            "bm_george"
-        )
+    fun testPhononVoicesAvailable() {
+        val voice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)
+        assertNotNull("Default voice must exist", voice)
+        assertEquals("default", voice.id)
+        assertTrue("Voice must have non-empty name", voice.name.isNotBlank())
+        assertTrue("Voice must have non-empty description", voice.description.isNotBlank())
 
-        for (voiceId in requiredVoices) {
-            val voice = KokoroVoice.findById(voiceId)
-            assertNotNull("Voice $voiceId must exist", voice)
-            assertEquals(voiceId, voice.id)
-            assertTrue("Voice must have non-empty name", voice.name.isNotBlank())
-            assertTrue("Voice must have non-empty description", voice.description.isNotBlank())
-            assertTrue("Voice must have valid sid index >= 0", voice.sid >= 0)
-        }
+        val dynamic = KokoroVoice.fromDynamicNames(listOf("default", "af_custom"))
+        assertEquals(2, dynamic.size)
+        assertEquals("default", dynamic[0].id)
+        assertEquals("af_custom", dynamic[1].id)
     }
 
     @Test
-    fun testDefaultVoiceIsHeart() {
-        assertEquals("af_heart", KokoroVoice.DEFAULT_VOICE_ID)
-        val defaultVoice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)
-        assertEquals("Heart", defaultVoice.name)
-        assertEquals("Female", defaultVoice.gender)
+    fun testPhononModelCatalogHasQ4KPrimary() {
+        assertEquals("phonon_31m_en_q4k", KokoroModelCatalog.ALL_VARIANTS.first().id)
+        assertEquals("Q4_K", KokoroModelCatalog.PHONON_31M_EN_Q4K.precision)
+        assertTrue(
+            KokoroModelCatalog.PHONON_31M_EN_Q4K.files.any { it.relativePath == "model.q4k.gguf" }
+        )
+        assertEquals("Q8_0", KokoroModelCatalog.PHONON_31M_EN_Q8.precision)
+        assertTrue(
+            KokoroModelCatalog.PHONON_31M_EN_Q8.files.any { it.relativePath == "model.q8.gguf" }
+        )
     }
 
     @Test
@@ -56,4 +54,3 @@ class KokoroEngineTest {
         assertTrue("RTF should be well under 1.0 for fast inference", result.rtf < 1.0f)
     }
 }
-

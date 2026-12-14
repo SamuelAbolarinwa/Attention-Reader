@@ -79,44 +79,79 @@ fun AudioControlsBar(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            // Preparation Banner (when in Smooth Reading mode pre-buffering)
+            // Loading / Preparation / Buffering / Error Banner
+            val showBanner = playbackState is AudioPlaybackState.LoadingModel ||
+                playbackState is AudioPlaybackState.Preparing ||
+                playbackState is AudioPlaybackState.Buffering ||
+                playbackState is AudioPlaybackState.Error
+
             AnimatedVisibility(
-                visible = playbackState is AudioPlaybackState.Preparing,
+                visible = showBanner,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
-                if (playbackState is AudioPlaybackState.Preparing) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                ) {
+                    when (playbackState) {
+                        is AudioPlaybackState.LoadingModel -> {
                             Text(
                                 text = playbackState.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
-                            Text(
-                                text = "${playbackState.progressPercent}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(1.5.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { playbackState.progressPercent / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(RoundedCornerShape(1.5.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-                        )
+                        is AudioPlaybackState.Preparing -> {
+                            Text(
+                                text = playbackState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(1.5.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                            )
+                        }
+                        is AudioPlaybackState.Buffering -> {
+                            Text(
+                                text = playbackState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(1.5.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                            )
+                        }
+                        is AudioPlaybackState.Error -> {
+                            Text(
+                                text = playbackState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        else -> {}
                     }
                 }
             }
@@ -203,7 +238,11 @@ fun AudioControlsBar(
                             .clickable { onPlayPauseClicked() },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isBuffering || playbackState is AudioPlaybackState.Buffering || playbackState is AudioPlaybackState.Preparing) {
+                        if (isBuffering ||
+                            playbackState is AudioPlaybackState.LoadingModel ||
+                            playbackState is AudioPlaybackState.Buffering ||
+                            playbackState is AudioPlaybackState.Preparing
+                        ) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(24.dp),
                                 color = MaterialTheme.colorScheme.onPrimary,

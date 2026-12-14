@@ -47,10 +47,40 @@ data class GeneratedAudioResult(
     }
 }
 
+data class StreamGenerationStats(
+    val samplesCount: Long,
+    val sampleRate: Int = 24000,
+    val audioDurationMs: Long,
+    val ttfaMs: Long,
+    val totalGenTimeMs: Long,
+    val rtf: Float
+)
+
 interface KokoroEngine {
     fun initialize(modelDir: File, numThreads: Int = 2): Result<Unit>
     fun isInitialized(): Boolean
     fun generate(text: String, voice: KokoroVoice, speed: Float = 1.0f, wordTokens: List<WordToken> = emptyList()): Result<GeneratedAudioResult>
+    fun streamGenerate(
+        text: String,
+        voice: KokoroVoice,
+        speed: Float = 1.0f,
+        onPcmChunk: (FloatArray) -> Boolean
+    ): Result<StreamGenerationStats> {
+        return generate(text, voice, speed).map { res ->
+            if (res.samples.isNotEmpty()) {
+                onPcmChunk(res.samples)
+            }
+            StreamGenerationStats(
+                samplesCount = res.samples.size.toLong(),
+                sampleRate = res.sampleRate,
+                audioDurationMs = res.durationMs,
+                ttfaMs = res.generationTimeMs,
+                totalGenTimeMs = res.generationTimeMs,
+                rtf = res.rtf
+            )
+        }
+    }
+    fun availableVoices(): List<String> = emptyList()
     fun release()
 }
 

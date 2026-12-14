@@ -16,10 +16,11 @@ import java.net.URL
 class KokoroModelManager(private val context: Context) {
 
     companion object {
-        private const val TAG = "KokoroModelManager"
+        private const val TAG = "PhononModelManager"
     }
 
-    private val modelsRoot = File(context.filesDir, "kokoro_models").apply { mkdirs() }
+    private val modelsRoot = File(context.filesDir, "phonon_models").apply { mkdirs() }
+    private val legacyKokoroRoot = File(context.filesDir, "kokoro_models")
 
     private val _downloadProgress = MutableStateFlow<ModelDownloadProgress?>(null)
     val downloadProgress: StateFlow<ModelDownloadProgress?> = _downloadProgress.asStateFlow()
@@ -35,19 +36,27 @@ class KokoroModelManager(private val context: Context) {
         val modelDir = getModelDir(variantId)
         if (!modelDir.exists() || !modelDir.isDirectory) return false
 
-        val hasOnnx = (File(modelDir, "model.int8.onnx").exists() && File(modelDir, "model.int8.onnx").length() > 10_000_000L) ||
-                (File(modelDir, "model.onnx").exists() && File(modelDir, "model.onnx").length() > 10_000_000L)
-        val hasVoices = File(modelDir, "voices.bin").exists() && File(modelDir, "voices.bin").length() > 1_000_000L
-        val hasTokens = File(modelDir, "tokens.txt").exists() && File(modelDir, "tokens.txt").length() > 100L
+        val hasConfig = File(modelDir, "config.json").let { it.exists() && it.length() > 50L }
+        val hasTokenizer = File(modelDir, "tokenizer.json").let { it.exists() && it.length() > 500L }
+        val hasVoice = File(modelDir, "default-voice.safetensors").let { it.exists() && it.length() > 500L } ||
+                File(modelDir, "voices").let { it.exists() && it.isDirectory && (it.listFiles()?.isNotEmpty() == true) }
 
-        return hasOnnx && hasVoices && hasTokens
+        val hasWeights = when (variantId) {
+            "phonon_31m_en_q4k" -> File(modelDir, "model.q4k.gguf").let { it.exists() && it.length() > 40_000_000L }
+            "phonon_31m_en_q8" -> File(modelDir, "model.q8.gguf").let { it.exists() && it.length() > 50_000_000L }
+            else -> File(modelDir, "model.q4k.gguf").exists() ||
+                    File(modelDir, "model.q8.gguf").exists() ||
+                    File(modelDir, "model.safetensors").exists()
+        }
+
+        return hasConfig && hasTokenizer && hasVoice && hasWeights
     }
 
     fun getInstalledModels(): List<KokoroModelVariant> {
-        // Return installed models; prioritize INT8 fast model if installed
+        // Prioritize Q4_K primary model over Q8_0
         return KokoroModelCatalog.ALL_VARIANTS
             .filter { isModelInstalled(it.id) }
-            .sortedBy { if (it.precision == "INT8") 0 else 1 }
+            .sortedBy { if (it.precision == "Q4_K") 0 else 1 }
     }
 
     fun getAvailableStorageBytes(): Long {
@@ -55,15 +64,45 @@ class KokoroModelManager(private val context: Context) {
         return stat.availableBlocksLong * stat.blockSizeLong
     }
 
+    /**
+     * Safely removes obsolete Kokoro ONNX models, voices.bin, lexicons, and incomplete staging
+     * directories once Phonon is installed and active. Does NOT touch documents, Room DB, or prefs.
+     * Returns total bytes recovered.
+     */
+    suspend fun cleanObsoleteKokoroModels(): Long = withContext(Dispatchers.IO) {
+        var recoveredBytes = 0L
+        if (legacyKokoroRoot.exists()) {
+            recoveredBytes += calculateDirSize(legacyKokoroRoot)
+            val deleted = legacyKokoroRoot.deleteRecursively()
+            Log.i(TAG, "Cleaned obsolete Kokoro models at ${legacyKokoroRoot.absolutePath}: deleted=$deleted, recovered=${recoveredBytes / (1024 * 1024)} MB")
+        }
+        // Also clean any leftover Kokoro staging folders if any exist
+        context.filesDir.listFiles()?.forEach { file ->
+            if (file.isDirectory && file.name.startsWith("kokoro_") && file.name != "phonon_models") {
+                recoveredBytes += calculateDirSize(file)
+                file.deleteRecursively()
+            }
+        }
+        recoveredBytes
+    }
+
+    fun getObsoleteKokoroSizeBytes(): Long {
+        return if (legacyKokoroRoot.exists()) calculateDirSize(legacyKokoroRoot) else 0L
+    }
+
+    private fun calculateDirSize(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
+        return dir.listFiles()?.sumOf { calculateDirSize(it) } ?: 0L
+    }
+
     suspend fun downloadModel(variantId: String): Result<File> = withContext(Dispatchers.IO) {
         val variant = KokoroModelCatalog.getVariant(variantId)
         val finalTargetDir = getModelDir(variantId)
-        // Use a staging directory for atomic installation so existing working models are never corrupted
         val stagingDir = File(modelsRoot, "${variantId}_staging").apply { mkdirs() }
 
         isCancelled = false
 
-        // Storage check: ensure at least (modelSize + 100MB) free
         val requiredBytes = variant.downloadSizeBytes + 100L * 1024 * 1024
         val availableBytes = getAvailableStorageBytes()
         if (availableBytes < requiredBytes) {
@@ -87,15 +126,14 @@ class KokoroModelManager(private val context: Context) {
                 val destFile = File(stagingDir, fileEntry.relativePath)
                 destFile.parentFile?.mkdirs()
 
-                // If already downloaded in final dir or staging, reuse
                 val existingInFinal = File(finalTargetDir, fileEntry.relativePath)
-                if (existingInFinal.exists() && existingInFinal.length() >= fileEntry.expectedSizeBytes * 0.95) {
+                if (existingInFinal.exists() && existingInFinal.length() >= fileEntry.expectedSizeBytes) {
                     existingInFinal.copyTo(destFile, overwrite = true)
                     totalBytesDownloaded += destFile.length()
                     continue
                 }
 
-                if (destFile.exists() && destFile.length() >= fileEntry.expectedSizeBytes * 0.95) {
+                if (destFile.exists() && destFile.length() >= fileEntry.expectedSizeBytes && fileEntry.expectedSizeBytes > 10_000L) {
                     totalBytesDownloaded += destFile.length()
                     continue
                 }
@@ -106,14 +144,14 @@ class KokoroModelManager(private val context: Context) {
                     currentFileName = fileEntry.relativePath,
                     bytesDownloaded = totalBytesDownloaded,
                     totalBytes = totalExpectedBytes,
-                    progressPercent = if (totalExpectedBytes > 0) ((totalBytesDownloaded * 100) / totalExpectedBytes).toInt() else 0
+                    progressPercent = if (totalExpectedBytes > 0) ((totalBytesDownloaded * 100) / totalExpectedBytes).toInt().coerceIn(0, 99) else 0
                 )
 
                 downloadFileWithProgress(
                     urlStr = fileEntry.downloadUrl,
                     tempFile = tempFile,
                     destFile = destFile,
-                    expectedSize = fileEntry.expectedSizeBytes,
+                    minExpectedSize = fileEntry.expectedSizeBytes,
                     onProgress = { bytesInFile ->
                         if (isCancelled) throw InterruptedException("Download cancelled.")
                         val currentTotal = totalBytesDownloaded + bytesInFile
@@ -131,15 +169,14 @@ class KokoroModelManager(private val context: Context) {
                 totalBytesDownloaded += destFile.length()
             }
 
-            // Verify all required files exist and are valid before committing to final targetDir
+            // Verify all required files exist and meet minimum valid size before atomic commit
             for (fileEntry in variant.files) {
                 val downloadedFile = File(stagingDir, fileEntry.relativePath)
-                if (!downloadedFile.exists() || downloadedFile.length() < fileEntry.expectedSizeBytes * 0.90) {
-                    throw IllegalStateException("Downloaded file ${fileEntry.relativePath} is incomplete (${downloadedFile.length()} vs expected ${fileEntry.expectedSizeBytes})")
+                if (!downloadedFile.exists() || downloadedFile.length() < fileEntry.expectedSizeBytes) {
+                    throw IllegalStateException("Downloaded file ${fileEntry.relativePath} is incomplete (${downloadedFile.length()} bytes, min expected ${fileEntry.expectedSizeBytes})")
                 }
             }
 
-            // Atomic commit: move staging directory files into final target directory
             finalTargetDir.mkdirs()
             stagingDir.listFiles()?.forEach { file ->
                 file.copyRecursively(File(finalTargetDir, file.name), overwrite = true)
@@ -154,7 +191,7 @@ class KokoroModelManager(private val context: Context) {
                 isComplete = true
             )
 
-            Log.i(TAG, "Model $variantId successfully installed into ${finalTargetDir.absolutePath}")
+            Log.i(TAG, "Phonon model $variantId successfully installed into ${finalTargetDir.absolutePath}")
             Result.success(finalTargetDir)
         } catch (e: Exception) {
             Log.e(TAG, "Download failed for model $variantId: ${e.message}", e)
@@ -170,7 +207,7 @@ class KokoroModelManager(private val context: Context) {
         urlStr: String,
         tempFile: File,
         destFile: File,
-        expectedSize: Long,
+        minExpectedSize: Long,
         onProgress: (Long) -> Unit,
         redirectCount: Int = 0
     ) {
@@ -186,9 +223,8 @@ class KokoroModelManager(private val context: Context) {
             connection.connectTimeout = 30000
             connection.readTimeout = 60000
 
-            // Check if we can resume partial download
             val existingBytes = if (tempFile.exists()) tempFile.length() else 0L
-            val isResuming = existingBytes > 0 && existingBytes < expectedSize
+            val isResuming = existingBytes > 100_000L && existingBytes < minExpectedSize
             if (isResuming) {
                 connection.setRequestProperty("Range", "bytes=$existingBytes-")
             }
@@ -196,12 +232,11 @@ class KokoroModelManager(private val context: Context) {
             connection.connect()
 
             val responseCode = connection.responseCode
-            // Follow redirects manually if needed
             if (responseCode in listOf(HttpURLConnection.HTTP_MOVED_PERM, HttpURLConnection.HTTP_MOVED_TEMP, 307, 308)) {
                 val newUrl = connection.getHeaderField("Location")
                 if (!newUrl.isNullOrBlank()) {
                     connection.disconnect()
-                    return downloadFileWithProgress(newUrl, tempFile, destFile, expectedSize, onProgress, redirectCount + 1)
+                    return downloadFileWithProgress(newUrl, tempFile, destFile, minExpectedSize, onProgress, redirectCount + 1)
                 }
             }
 
@@ -231,7 +266,6 @@ class KokoroModelManager(private val context: Context) {
                 }
             }
 
-            // Atomic rename from temp file to destination
             if (!tempFile.renameTo(destFile)) {
                 tempFile.copyTo(destFile, overwrite = true)
                 tempFile.delete()

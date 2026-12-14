@@ -9,8 +9,9 @@ import com.kokoro.reader.data.cache.AudioCacheManager
 import com.kokoro.reader.data.db.AppDatabase
 import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.repository.DocumentRepository
+import com.kokoro.reader.tts.KokoroEngine
 import com.kokoro.reader.tts.KokoroModelManager
-import com.kokoro.reader.tts.KokoroSherpaBackend
+import com.kokoro.reader.tts.PhononBackend
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,7 +41,7 @@ class KokoroReaderApp : Application() {
     lateinit var modelManager: KokoroModelManager
         private set
 
-    lateinit var ttsEngine: KokoroSherpaBackend
+    lateinit var ttsEngine: KokoroEngine
         private set
 
     lateinit var playerEngine: AudioPlayerEngine
@@ -62,7 +63,7 @@ class KokoroReaderApp : Application() {
         cacheManager = AudioCacheManager(this, database)
         documentRepository = DocumentRepository(this, database)
         modelManager = KokoroModelManager(this)
-        ttsEngine = KokoroSherpaBackend(this)
+        ttsEngine = PhononBackend(this)
         playerEngine = AudioPlayerEngine(this)
         narrationCoordinator = NarrationCoordinator(this, ttsEngine, cacheManager, playerEngine, documentRepository, preferences)
         progressiveQueue = AudioProgressiveQueue(this, ttsEngine, cacheManager, playerEngine)
@@ -97,7 +98,14 @@ class KokoroReaderApp : Application() {
 
             val result = ttsEngine.initialize(modelDir, threads)
             return if (result.isSuccess) {
-                Log.i(LOGCAT_TAG, "ensureTtsInitialized: Engine initialized and ready for speech synthesis!")
+                Log.i(LOGCAT_TAG, "ensureTtsInitialized: Phonon 31M initialized and ready for streaming synthesis!")
+                // Once Phonon is verified initialized, safely remove obsolete Kokoro models
+                appScope.launch(Dispatchers.IO) {
+                    val recovered = modelManager.cleanObsoleteKokoroModels()
+                    if (recovered > 0L) {
+                        Log.i(LOGCAT_TAG, "Recovered ${recovered / (1024 * 1024)} MB by removing obsolete Kokoro models.")
+                    }
+                }
                 true
             } else {
                 Log.e(LOGCAT_TAG, "ensureTtsInitialized: Engine initialization failed", result.exceptionOrNull())

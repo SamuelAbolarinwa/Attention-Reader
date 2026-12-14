@@ -90,3 +90,4 @@ class NarrationCoordinatorLogicTest {
         assertTrue("Target position $targetBackward is below 0ms", targetBackward < 0L)
     }
 }
+

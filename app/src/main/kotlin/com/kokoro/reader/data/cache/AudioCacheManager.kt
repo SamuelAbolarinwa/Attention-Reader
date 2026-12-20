@@ -27,7 +27,7 @@ class AudioCacheManager(
         segmentIndex: Int,
         text: String,
         voiceId: String,
-        modelVersion: String = "kokoro_v1"
+        modelVersion: String = "phonon31m_q4k_v3"
     ): String {
         val hash = hashText(text)
         return "${documentId}_${segmentIndex}_${hash}_${voiceId}_${modelVersion}"
@@ -129,15 +129,34 @@ class AudioCacheManager(
         database.cachedAudioDao().deleteByDocumentId(documentId)
     }
 
-    suspend fun clearAllCache() = withContext(Dispatchers.IO) {
-        cacheDir.listFiles()?.forEach { it.delete() }
+    suspend fun getPreviewCacheSizeFormatted(): String = withContext(Dispatchers.IO) {
+        val bytes = voicePreviewDir.listFiles()?.sumOf { it.length() } ?: 0L
+        String.format("%.1f MB", bytes.toDouble() / (1024 * 1024))
+    }
+
+    suspend fun clearPreviewCache() = withContext(Dispatchers.IO) {
         voicePreviewDir.listFiles()?.forEach { it.delete() }
+    }
+
+    suspend fun clearDocumentCache() = withContext(Dispatchers.IO) {
+        cacheDir.listFiles()?.forEach { it.delete() }
         database.cachedAudioDao().clearAll()
     }
 
+    suspend fun clearAllCache() = withContext(Dispatchers.IO) {
+        clearDocumentCache()
+        clearPreviewCache()
+    }
+
+    private fun previewFileName(voiceId: String): String {
+        val sampleHash = hashText(com.kokoro.reader.data.model.KokoroVoice.PREVIEW_SAMPLE_TEXT)
+        return "preview_${voiceId}_${sampleHash}_phonon31m_q4k.pcm"
+    }
+
     suspend fun getCachedVoicePreview(voiceId: String): ByteArray? = withContext(Dispatchers.IO) {
-        val file = File(voicePreviewDir, "preview_${voiceId}.pcm")
+        val file = File(voicePreviewDir, previewFileName(voiceId))
         if (file.exists() && file.length() > 0) {
+            file.setLastModified(System.currentTimeMillis())
             file.readBytes()
         } else {
             null
@@ -145,10 +164,17 @@ class AudioCacheManager(
     }
 
     suspend fun putCachedVoicePreview(voiceId: String, pcmBytes: ByteArray) = withContext(Dispatchers.IO) {
-        val file = File(voicePreviewDir, "preview_${voiceId}.pcm")
-        val tmp = File(voicePreviewDir, "preview_${voiceId}.tmp")
+        val file = File(voicePreviewDir, previewFileName(voiceId))
+        val tmp = File(voicePreviewDir, "${previewFileName(voiceId)}.tmp")
         tmp.writeBytes(pcmBytes)
         tmp.renameTo(file)
+        // Bounded LRU eviction for voice previews (max 20 cached samples)
+        val allPreviews = voicePreviewDir.listFiles { _, name -> name.endsWith(".pcm") }
+            ?.sortedBy { it.lastModified() }
+            ?: emptyList()
+        if (allPreviews.size > 20) {
+            allPreviews.take(allPreviews.size - 20).forEach { it.delete() }
+        }
     }
 
     private fun hashText(text: String): String {

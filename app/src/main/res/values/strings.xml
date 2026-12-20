@@ -1,3 +1,11 @@
 <resources>
-    <string name="app_name">Kokoro Reader</string>
+    <string name="app_name">Attention Reader</string>
+    <string name="notification_channel_name">Attention Reader Playback</string>
+    <string name="notification_channel_description">Media controls for offline document narration</string>
+    <string name="cd_play">Play narration</string>
+    <string name="cd_pause">Pause narration</string>
+    <string name="cd_rewind_15">Rewind 15 seconds</string>
+    <string name="cd_forward_15">Forward 15 seconds</string>
+    <string name="cd_prev_sentence">Previous sentence</string>
+    <string name="cd_next_sentence">Next sentence</string>
 </resources>

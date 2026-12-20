@@ -143,7 +143,31 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
     }
 
     private companion object {
-        val lib: Lib = Native.load("ptts_ffi", Lib::class.java)
+        val lib: Lib = Native.load(selectNativeLibraryName(), Lib::class.java)
+
+        private fun selectNativeLibraryName(): String {
+            val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+            if (!abi.startsWith("arm64")) {
+                return "ptts_ffi"
+            }
+            return if (hasArm64DotProdAndFp16()) "ptts_ffi" else "ptts_ffi_portable"
+        }
+
+        private fun hasArm64DotProdAndFp16(): Boolean {
+            return try {
+                val cpuInfo = java.io.File("/proc/cpuinfo").readText()
+                val featuresLine = cpuInfo.lineSequence()
+                    .firstOrNull { it.startsWith("Features", ignoreCase = true) }
+                    ?.lowercase()
+                    ?: return false
+                val tokens = featuresLine.split(Regex("\\s+")).toSet()
+                val hasDotProd = tokens.contains("asimddp")
+                val hasFp16 = tokens.contains("fphp") || tokens.contains("asimdhp")
+                hasDotProd && hasFp16
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 }
 

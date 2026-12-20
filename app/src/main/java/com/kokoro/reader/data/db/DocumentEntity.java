@@ -3,6 +3,7 @@ package com.kokoro.reader.data.db;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.room.Entity;
+import androidx.room.Ignore;
 import androidx.room.PrimaryKey;
 
 import com.kokoro.reader.data.model.DocumentItem;
@@ -27,11 +28,20 @@ public class DocumentEntity {
     public long createdAt;
     public long lastOpenedAt;
     public long fileSizeBytes;
+    @Nullable
+    public String author;
+    @Nullable
+    public String collectionName;
+    public boolean isArchived;
+    @Nullable
+    public String contentHash;
+    public int wordCount;
 
     public DocumentEntity() {
         this.id = "";
     }
 
+    @Ignore
     public DocumentEntity(
             @NonNull String id,
             String title,
@@ -46,7 +56,12 @@ public class DocumentEntity {
             float lastPlaybackSpeed,
             long createdAt,
             long lastOpenedAt,
-            long fileSizeBytes
+            long fileSizeBytes,
+            @Nullable String author,
+            @Nullable String collectionName,
+            boolean isArchived,
+            @Nullable String contentHash,
+            int wordCount
     ) {
         this.id = id;
         this.title = title;
@@ -62,6 +77,11 @@ public class DocumentEntity {
         this.createdAt = createdAt;
         this.lastOpenedAt = lastOpenedAt;
         this.fileSizeBytes = fileSizeBytes;
+        this.author = author;
+        this.collectionName = collectionName;
+        this.isArchived = isArchived;
+        this.contentHash = contentHash;
+        this.wordCount = wordCount;
     }
 
     public DocumentItem toDomain() {
@@ -85,7 +105,12 @@ public class DocumentEntity {
                 lastPlaybackSpeed,
                 createdAt,
                 lastOpenedAt,
-                fileSizeBytes
+                fileSizeBytes,
+                author,
+                collectionName,
+                isArchived,
+                contentHash,
+                wordCount
         );
     }
 
@@ -104,8 +129,12 @@ public class DocumentEntity {
                 item.getLastPlaybackSpeed(),
                 item.getCreatedAt(),
                 item.getLastOpenedAt(),
-                item.getFileSizeBytes()
+                item.getFileSizeBytes(),
+                item.getAuthor(),
+                item.getCollectionName(),
+                item.isArchived(),
+                item.getContentHash(),
+                item.getWordCount()
         );
     }
 }
-

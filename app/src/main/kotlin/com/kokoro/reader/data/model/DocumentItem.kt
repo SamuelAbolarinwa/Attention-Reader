@@ -30,9 +30,21 @@ data class DocumentItem(
     val lastPlaybackSpeed: Float = 1.0f,
     val createdAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = System.currentTimeMillis(),
-    val fileSizeBytes: Long = 0L
+    val fileSizeBytes: Long = 0L,
+    val author: String? = null,
+    val collectionName: String? = null,
+    val isArchived: Boolean = false,
+    val contentHash: String? = null,
+    val wordCount: Int = 0
 ) {
     val formattedProgress: String
         get() = "${(progress * 100).toInt()}%"
-}
 
+    val estimatedRemainingMinutes: Int
+        get() {
+            val totalWords = if (wordCount > 0) wordCount else totalSegments * 22
+            val remainingWords = (totalWords * (1f - progress.coerceIn(0f, 1f))).toInt()
+            val wpm = (155f * lastPlaybackSpeed.coerceAtLeast(0.5f))
+            return kotlin.math.ceil(remainingWords / wpm).toInt().coerceAtLeast(if (progress >= 0.99f) 0 else 1)
+        }
+}

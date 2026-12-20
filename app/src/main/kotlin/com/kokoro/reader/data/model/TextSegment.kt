@@ -18,7 +18,10 @@ data class TextSegment(
     val normalizedText: String,
     val startCharOffset: Int,
     val endCharOffset: Int,
-    val wordTokens: List<WordToken>
+    val wordTokens: List<WordToken>,
+    val blockId: String? = null,
+    val pageIndex: Int = 0,
+    val rects: List<NormalizedRect> = emptyList()
 ) {
     val wordCount: Int get() = wordTokens.size
 

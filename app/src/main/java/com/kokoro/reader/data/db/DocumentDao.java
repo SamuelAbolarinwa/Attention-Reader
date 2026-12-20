@@ -17,6 +17,9 @@ public interface DocumentDao {
     @Query("SELECT * FROM documents WHERE id = :id")
     DocumentEntity getDocumentById(String id);
 
+    @Query("SELECT * FROM documents WHERE contentHash = :hash LIMIT 1")
+    DocumentEntity getDocumentByContentHash(String hash);
+
     @Query("SELECT * FROM documents WHERE title LIKE '%' || :query || '%' ORDER BY lastOpenedAt DESC")
     List<DocumentEntity> searchDocuments(String query);
 
@@ -29,10 +32,15 @@ public interface DocumentDao {
     @Query("UPDATE documents SET currentSegmentIndex = :segmentIndex, currentWordIndex = :wordIndex, progress = :progress, lastOpenedAt = :timestamp WHERE id = :id")
     void updateReadingProgress(String id, int segmentIndex, int wordIndex, float progress, long timestamp);
 
+    @Query("UPDATE documents SET isArchived = :archived WHERE id = :id")
+    void setArchived(String id, boolean archived);
+
+    @Query("UPDATE documents SET collectionName = :collectionName WHERE id = :id")
+    void setCollection(String id, String collectionName);
+
     @Query("DELETE FROM documents WHERE id = :id")
     void deleteDocumentById(String id);
 
     @Delete
     void deleteDocument(DocumentEntity document);
 }
-

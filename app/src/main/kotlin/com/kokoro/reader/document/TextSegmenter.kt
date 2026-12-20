@@ -1,13 +1,18 @@
 package com.kokoro.reader.document
 
+import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.model.WordToken
-import java.util.UUID
 import java.util.regex.Pattern
 
 object TextSegmenter {
 
-    private val ABBREVIATION_SUFFIX_REGEX = Regex("""\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|al|St|Ave|Rd|e\.g|i\.e)\.$""", RegexOption.IGNORE_CASE)
+    private val ABBREVIATION_SUFFIX_REGEX = Regex(
+        """\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|al|St|Ave|Rd|Fig|Eq|Vol|No|pp|Ch|Sec|e\.g|i\.e)\.$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SINGLE_INITIAL_REGEX = Regex("""\b[A-Z]\.$""")
+    private val URL_TOKEN_REGEX = Regex("""https?://\S+|www\.\S+""", RegexOption.IGNORE_CASE)
     private val CITATION_END_REGEX = Regex("""\[\d+(?:,\s*\d+)*\]$""")
 
     fun segmentDocument(documentId: String, rawText: String): List<TextSegment> {
@@ -65,10 +70,58 @@ object TextSegmenter {
         return segments
     }
 
+    /**
+     * Segments ordered DocumentBlocks into speakable TextSegments while preserving
+     * source block identity, pageIndex, and normalized bounding rectangles.
+     */
+    fun segmentBlocks(documentId: String, blocks: List<DocumentBlock>): List<TextSegment> {
+        val segments = mutableListOf<TextSegment>()
+        var segmentIndex = 0
+        var charOffset = 0
+
+        for ((bIdx, block) in blocks.withIndex()) {
+            if (!block.includeInSpeech || block.speakableText.isBlank()) continue
+
+            val sentences = splitIntoSentences(block.speakableText.trim())
+            val chunked = createAdaptiveChunks(sentences, isFirstChunk = segments.isEmpty())
+
+            for (chunk in chunked) {
+                val chunkText = chunk.joinToString(" ")
+                val startOffset = charOffset
+                val endOffset = startOffset + chunkText.length
+                val wordTokens = extractWordTokens(chunkText, startOffset)
+                val normalized = TextNormalizer.normalize(chunkText)
+
+                segments.add(
+                    TextSegment(
+                        id = "${documentId}_seg_$segmentIndex",
+                        documentId = documentId,
+                        index = segmentIndex,
+                        paragraphIndex = bIdx,
+                        text = chunkText,
+                        normalizedText = normalized,
+                        startCharOffset = startOffset,
+                        endCharOffset = endOffset,
+                        wordTokens = wordTokens,
+                        blockId = block.id,
+                        pageIndex = block.anchor.pageIndex,
+                        rects = block.anchor.rects
+                    )
+                )
+                segmentIndex++
+                charOffset = endOffset + 1
+            }
+        }
+        return segments
+    }
+
     private fun splitIntoSentences(paragraph: String): List<String> {
         val sentences = mutableListOf<String>()
         val sb = StringBuilder()
         var i = 0
+
+        // Precompute URL spans so periods inside URLs never split sentences
+        val urlRanges = URL_TOKEN_REGEX.findAll(paragraph).map { it.range }.toList()
 
         while (i < paragraph.length) {
             val c = paragraph[i]
@@ -77,21 +130,21 @@ object TextSegmenter {
             if (c == '.' || c == '?' || c == '!' || c == ';') {
                 val currentText = sb.toString().trimEnd()
 
-                // Check if this period is part of a decimal number (e.g. "3.14")
+                val insideUrl = urlRanges.any { i in it }
+                val isEllipsis = (c == '.' && ((i + 1 < paragraph.length && paragraph[i + 1] == '.') ||
+                        (i > 0 && paragraph[i - 1] == '.')))
                 val isDecimal = (c == '.' && i > 0 && i < paragraph.length - 1 &&
                         paragraph[i - 1].isDigit() && paragraph[i + 1].isDigit())
-
-                // Check if this period is part of a known abbreviation
                 val isAbbrev = (c == '.' && ABBREVIATION_SUFFIX_REGEX.containsMatchIn(currentText))
+                val isInitial = (c == '.' && SINGLE_INITIAL_REGEX.containsMatchIn(currentText))
 
-                // Check if period is inside quotes or parentheses
                 val openParens = currentText.count { it == '(' } - currentText.count { it == ')' }
                 val openBrackets = currentText.count { it == '[' } - currentText.count { it == ']' }
 
-                val atSentenceEnd = !isDecimal && !isAbbrev && openParens <= 0 && openBrackets <= 0
+                val atSentenceEnd = !insideUrl && !isEllipsis && !isDecimal && !isAbbrev && !isInitial &&
+                    openParens <= 0 && openBrackets <= 0
 
                 if (atSentenceEnd) {
-                    // Check if next char is whitespace or end of string
                     val isNextWhitespace = (i == paragraph.length - 1 || paragraph[i + 1].isWhitespace())
                     if (isNextWhitespace) {
                         sentences.add(sb.toString().trim())
@@ -170,33 +223,38 @@ object TextSegmenter {
         var currentWordCount = 0
 
         // Target word counts:
-        // First chunk of document: 10 - 14 words for ultra-fast time-to-first-audio (2-4 seconds)
-        // Subsequent chunks: 25 - 35 words for optimal sustained inference efficiency
+        // First chunk: ~18-24 words (fast TTFA without chopping short opening sentences)
+        // Subsequent chunks: context-aware grouping of 3-5 sentences (~45-85 words) per paragraph
         var isCurrentFirst = isFirstChunk
-        var targetWordLimit = if (isCurrentFirst) 14 else 35
+        var targetWordLimit = if (isCurrentFirst) 22 else 85
+        var maxSentencesInChunk = if (isCurrentFirst) 1 else 5
 
         for (sentence in sentences) {
             val clauses = splitLongSentence(sentence, targetWordLimit)
             for (clause in clauses) {
                 val wordsInClause = clause.split(Regex("""\s+""")).count { it.isNotBlank() }
 
-                if (currentChunk.isNotEmpty() && (currentWordCount + wordsInClause > targetWordLimit)) {
+                if (currentChunk.isNotEmpty() &&
+                    (currentWordCount + wordsInClause > targetWordLimit || currentChunk.size >= maxSentencesInChunk)
+                ) {
                     chunks.add(currentChunk.toList())
                     currentChunk = mutableListOf()
                     currentWordCount = 0
                     isCurrentFirst = false
-                    targetWordLimit = 35
+                    targetWordLimit = 85
+                    maxSentencesInChunk = 5
                 }
 
                 currentChunk.add(clause)
                 currentWordCount += wordsInClause
 
-                if (isCurrentFirst && currentWordCount >= 8) {
+                if (isCurrentFirst && currentWordCount >= 14) {
                     chunks.add(currentChunk.toList())
                     currentChunk = mutableListOf()
                     currentWordCount = 0
                     isCurrentFirst = false
-                    targetWordLimit = 35
+                    targetWordLimit = 85
+                    maxSentencesInChunk = 5
                 }
             }
         }

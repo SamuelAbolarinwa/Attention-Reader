@@ -13,8 +13,8 @@ android {
         applicationId = "com.kokoro.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -101,8 +101,9 @@ dependencies {
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.ui)
 
-    // Local Parsers (PdfBox) & Phonon FFI via JNA
+    // Local Parsers (PdfBox), Bundled Offline OCR (ML Kit) & Phonon FFI via JNA
     implementation(fileTree("libs") { include("pdfbox-android-*.aar", "*.jar") })
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("net.java.dev.jna:jna:5.17.0@aar")
 
     // Unit Testing

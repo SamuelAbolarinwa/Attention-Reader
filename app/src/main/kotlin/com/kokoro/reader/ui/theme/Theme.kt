@@ -1,77 +1,89 @@
 package com.kokoro.reader.ui.theme
 
 import android.app.Activity
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
-private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80,
-    background = Color(0xFF141218),
-    surface = Color(0xFF141218)
+private val AttentionDarkColorScheme = darkColorScheme(
+    primary = MintAccent,
+    onPrimary = InkBackground,
+    primaryContainer = Color(0xFF1E332A),
+    onPrimaryContainer = WarmPaperText,
+    secondary = WarmPaperMuted,
+    onSecondary = InkBackground,
+    background = InkBackground,
+    onBackground = WarmPaperText,
+    surface = InkSurface,
+    onSurface = WarmPaperText,
+    surfaceVariant = InkSurfaceVariant,
+    onSurfaceVariant = WarmPaperMuted,
+    outline = Color(0xFF31363B)
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40,
-    background = Color(0xFFFEF7FF),
-    surface = Color(0xFFFEF7FF)
+private val AttentionLightColorScheme = lightColorScheme(
+    primary = MintDarkAccent,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6ECE1),
+    onPrimaryContainer = InkText,
+    secondary = InkMuted,
+    onSecondary = Color.White,
+    background = LightPaperBackground,
+    onBackground = InkText,
+    surface = LightPaperSurface,
+    onSurface = InkText,
+    surfaceVariant = LightPaperSurfaceVariant,
+    onSurfaceVariant = InkMuted,
+    outline = Color(0xFFCFD3CC)
 )
 
 private val SepiaColorScheme = lightColorScheme(
-    primary = Color(0xFF8B5A2B),
+    primary = Color(0xFF2B7A5B),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFE6DEC8),
+    onPrimaryContainer = SepiaText,
     secondary = Color(0xFF705D49),
-    tertiary = Color(0xFF7B5340),
     background = SepiaBackground,
     surface = SepiaSurface,
+    surfaceVariant = Color(0xFFEBD7B0),
     onBackground = SepiaText,
-    onSurface = SepiaText
+    onSurface = SepiaText,
+    onSurfaceVariant = Color(0xFF705D49)
 )
 
 private val OledColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80,
+    primary = MintAccent,
+    onPrimary = OledBlack,
+    primaryContainer = Color(0xFF1E332A),
+    onPrimaryContainer = OledText,
     background = OledBlack,
     surface = OledSurface,
+    surfaceVariant = Color(0xFF1A1A1A),
     onBackground = OledText,
-    onSurface = OledText
+    onSurface = OledText,
+    onSurfaceVariant = Color(0xFF9A9FA5)
 )
 
 @Composable
 fun KokoroReaderTheme(
     themeMode: String = "SYSTEM",
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = when (themeMode.uppercase()) {
         "WARM_SEPIA", "SEPIA" -> SepiaColorScheme
         "OLED_BLACK", "OLED" -> OledColorScheme
-        "DARK" -> DarkColorScheme
-        "LIGHT" -> LightColorScheme
-        else -> {
-            val context = LocalContext.current
-            if (dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            } else {
-                if (darkTheme) DarkColorScheme else LightColorScheme
-            }
-        }
+        "DARK" -> AttentionDarkColorScheme
+        "LIGHT" -> AttentionLightColorScheme
+        else -> if (darkTheme) AttentionDarkColorScheme else AttentionLightColorScheme
     }
 
     val view = LocalView.current
@@ -94,4 +106,3 @@ fun KokoroReaderTheme(
         content = content
     )
 }
-

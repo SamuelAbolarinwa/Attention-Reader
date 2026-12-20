@@ -26,6 +26,7 @@ class PhononBackend(private val context: Context) : KokoroEngine {
     private var loadedModelDir: String? = null
     private var loadedPrecision: String = "Q4_K"
     private var currentVoiceName: String? = null
+    private val lazilyLoadedVoices = HashSet<String>()
 
     // PhononTTS requires calls from one thread at a time
     private val engineLock = ReentrantLock()
@@ -66,9 +67,11 @@ class PhononBackend(private val context: Context) : KokoroEngine {
 
             Log.i(TAG, "Initializing Phonon 31M ($precisionLabel) from ${modelDir.absolutePath} with RAYON_NUM_THREADS=$threads...")
             val instance = PhononTTS(modelDir.absolutePath, "en")
+            lazilyLoadedVoices.clear()
+            lazilyLoadedVoices.addAll(instance.voices)
 
             val available = instance.voices
-            Log.i(TAG, "Phonon voices loaded: $available; languages: ${instance.languages}")
+            Log.i(TAG, "Phonon initialized lazily with base voices: $available; languages: ${instance.languages}")
             val defaultVoice = available.firstOrNull { it == "default" } ?: available.firstOrNull()
             if (defaultVoice != null) {
                 instance.setVoice(defaultVoice)
@@ -124,13 +127,7 @@ class PhononBackend(private val context: Context) : KokoroEngine {
         }
 
         return try {
-            val available = instance.voices
-            val targetVoice = when {
-                available.contains(voice.id) -> voice.id
-                available.contains("default") -> "default"
-                available.isNotEmpty() -> available.first()
-                else -> null
-            }
+            val targetVoice = resolveAndLoadVoice(instance, voice)
             if (targetVoice != null && targetVoice != currentVoiceName) {
                 instance.setVoice(targetVoice)
                 currentVoiceName = targetVoice
@@ -178,6 +175,24 @@ class PhononBackend(private val context: Context) : KokoroEngine {
             Log.e(TAG, "Phonon streaming synthesis error: ${t.message}", t)
             Result.failure(if (t is Exception) t else RuntimeException(t))
         }
+    }
+
+    private fun resolveAndLoadVoice(instance: PhononTTS, voice: KokoroVoice): String? {
+        if (lazilyLoadedVoices.contains(voice.id)) return voice.id
+        val modelDir = loadedModelDir ?: return "default"
+        val bankFile = File(File(modelDir, "voice_bank"), voice.assetFileName)
+        if (bankFile.exists() && bankFile.length() > 1000L) {
+            return try {
+                instance.addVoice(voice.id, bankFile.absolutePath)
+                lazilyLoadedVoices.add(voice.id)
+                Log.i(TAG, "Lazily loaded voice embedding: ${voice.name} (${voice.id})")
+                voice.id
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load voice ${voice.id}, falling back to default: ${e.message}")
+                if (lazilyLoadedVoices.contains("default")) "default" else lazilyLoadedVoices.firstOrNull()
+            }
+        }
+        return if (lazilyLoadedVoices.contains("default")) "default" else lazilyLoadedVoices.firstOrNull()
     }
 
     override fun generate(

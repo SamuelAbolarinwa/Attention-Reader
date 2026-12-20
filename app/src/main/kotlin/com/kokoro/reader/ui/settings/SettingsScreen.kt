@@ -21,7 +21,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DividerDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,11 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import com.kokoro.reader.ui.theme.HighlightBlue
-import com.kokoro.reader.ui.theme.HighlightGreen
-import com.kokoro.reader.ui.theme.HighlightOrange
-import com.kokoro.reader.ui.theme.HighlightPurple
-import com.kokoro.reader.ui.theme.HighlightYellow
+import com.kokoro.reader.BuildConfig
+import com.kokoro.reader.ui.theme.getWordHighlightColor
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,13 +59,14 @@ fun SettingsScreen(
 ) {
     val settings by viewModel.settings.collectAsState()
     val cacheSize by viewModel.cacheSizeFormatted.collectAsState()
+    val previewCacheSize by viewModel.previewCacheSizeFormatted.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Settings") },
+                title = { Text("Appearance & Settings") },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -96,22 +93,22 @@ fun SettingsScreen(
             SettingsSection(title = "Appearance & Theme") {
                 val themes = listOf(
                     "SYSTEM" to "System Default",
-                    "LIGHT" to "Clean Light",
-                    "WARM_SEPIA" to "Warm Sepia (Eye Comfort)",
-                    "DARK" to "Dark",
-                    "OLED_BLACK" to "Pure OLED Black"
+                    "DARK" to "Ink Dark (Default)",
+                    "LIGHT" to "Warm Paper Light",
+                    "WARM_SEPIA" to "Warm Sepia",
+                    "OLED_BLACK" to "OLED True Black"
                 )
-                themes.forEach { (key, label) ->
+                themes.forEach { (id, label) ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { viewModel.updateThemeMode(key) }
+                            .clickable { viewModel.updateThemeMode(id) }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
-                            selected = settings.themeMode == key,
-                            onClick = { viewModel.updateThemeMode(key) }
+                            selected = settings.themeMode.equals(id, ignoreCase = true),
+                            onClick = { viewModel.updateThemeMode(id) }
                         )
                         Text(text = label, style = MaterialTheme.typography.bodyMedium)
                     }
@@ -123,105 +120,130 @@ fun SettingsScreen(
             // Typography Section
             SettingsSection(title = "Reader Typography") {
                 Text(
-                    text = "Font Size: ${settings.fontSizeSp.toInt()} sp",
-                    style = MaterialTheme.typography.bodyMedium
+                    text = "Font Family",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Slider(
-                    value = settings.fontSizeSp,
-                    onValueChange = { viewModel.updateFontSize(it) },
-                    valueRange = 14f..30f,
-                    steps = 7
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Line Spacing: ${String.format("%.1f", settings.lineSpacingMultiplier)}x",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Slider(
-                    value = settings.lineSpacingMultiplier,
-                    onValueChange = { viewModel.updateLineSpacing(it) },
-                    valueRange = 1.1f..2.2f,
-                    steps = 10
-                )
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Side Margins: ${settings.horizontalPaddingDp} dp",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Slider(
-                    value = settings.horizontalPaddingDp.toFloat(),
-                    onValueChange = { viewModel.updateHorizontalPadding(it.toInt()) },
-                    valueRange = 8f..32f,
-                    steps = 5
-                )
-            }
-
-            HorizontalDivider()
-
-            // Highlighting Section
-            SettingsSection(title = "Speech Highlighting") {
-                Text(text = "Highlighting Mode", style = MaterialTheme.typography.bodyMedium)
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = settings.highlightMode == "SENTENCE",
-                            onClick = { viewModel.updateHighlightMode("SENTENCE") }
-                        )
-                        Text("Sentence", style = MaterialTheme.typography.bodyMedium)
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(
-                            selected = settings.highlightMode == "WORD",
-                            onClick = { viewModel.updateHighlightMode("WORD") }
-                        )
-                        Text("Word-by-word", style = MaterialTheme.typography.bodyMedium)
+                val families = listOf("SANS" to "Sans-Serif", "SERIF" to "Editorial Serif", "MONO" to "Monospace")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    families.forEach { (id, label) ->
+                        val selected = settings.fontFamily.equals(id, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .clickable { viewModel.updateFontFamily(id) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Text(text = "Highlight Color", style = MaterialTheme.typography.bodyMedium)
+                Text("Font Size: ${settings.fontSizeSp.toInt()} sp", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = settings.fontSizeSp,
+                    onValueChange = { viewModel.updateFontSize(it) },
+                    valueRange = 14f..28f
+                )
+
+                Text(
+                    "Line Spacing: ${String.format("%.1f", settings.lineSpacingMultiplier)}x",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Slider(
+                    value = settings.lineSpacingMultiplier,
+                    onValueChange = { viewModel.updateLineSpacing(it) },
+                    valueRange = 1.1f..2.0f
+                )
+
+                Text("Reading Margins: ${settings.horizontalPaddingDp} dp", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = settings.horizontalPaddingDp.toFloat(),
+                    onValueChange = { viewModel.updateHorizontalPadding(it.toInt()) },
+                    valueRange = 12f..36f
+                )
+            }
+
+            HorizontalDivider()
+
+            // Dual-Level Highlighting Section
+            SettingsSection(title = "Synchronised Highlighting") {
+                val modes = listOf(
+                    "SENTENCE" to "Sentence (Recommended)",
+                    "PARAGRAPH" to "Paragraph",
+                    "SENTENCE_AND_WORD" to "Sentence + Word (estimated)",
+                    "PARAGRAPH_AND_WORD" to "Paragraph + Word (estimated)",
+                    "WORD" to "Word only (estimated)",
+                    "NONE" to "Highlighting disabled"
+                )
+                modes.forEach { (id, label) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { viewModel.updateHighlightMode(id) }
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.highlightMode.equals(id, ignoreCase = true),
+                            onClick = { viewModel.updateHighlightMode(id) }
+                        )
+                        Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    val colors = listOf(
-                        "YELLOW" to Color(0xFFFFEB3B),
-                        "GREEN" to Color(0xFF4CAF50),
-                        "BLUE" to Color(0xFF2196F3),
-                        "ORANGE" to Color(0xFFFF9800),
-                        "PURPLE" to Color(0xFF9C27B0)
-                    )
-                    colors.forEach { (name, color) ->
-                        val isSelected = settings.highlightColor.equals(name, ignoreCase = true)
+                Text("Highlight Color", style = MaterialTheme.typography.bodyMedium)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val colors = listOf("MINT", "BLUE", "AMBER", "YELLOW")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    colors.forEach { colorName ->
+                        val isSelected = settings.highlightColor.equals(colorName, ignoreCase = true)
+                        val colorVal = getWordHighlightColor(colorName)
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
-                                .background(color)
+                                .background(colorVal)
                                 .border(
-                                    width = if (isSelected) 3.dp else 0.dp,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    width = if (isSelected) 3.dp else 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Gray.copy(alpha = 0.4f),
                                     shape = CircleShape
                                 )
-                                .clickable { viewModel.updateHighlightColor(name) }
+                                .clickable { viewModel.updateHighlightColor(colorName) }
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
-
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "Auto-scrolling", style = MaterialTheme.typography.bodyMedium)
+                        Text("Intelligent Auto-Scroll", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "Automatically scroll text to follow spoken speech",
+                            "Keep active passage visible; pauses when you scroll",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -231,83 +253,138 @@ fun SettingsScreen(
                         onCheckedChange = { viewModel.updateAutoScroll(it) }
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Keep screen on while reading", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.keepScreenOnReading,
+                        onCheckedChange = { viewModel.updateKeepScreenOnReading(it) }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Keep screen on in Pocket Mode", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.keepScreenOnPocketMode,
+                        onCheckedChange = { viewModel.updateKeepScreenOnPocketMode(it) }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Dim display in Pocket Mode", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.dimPocketMode,
+                        onCheckedChange = { viewModel.updateDimPocketMode(it) }
+                    )
+                }
             }
 
             HorizontalDivider()
 
-            // Performance & CPU
-            SettingsSection(title = "Hardware & Inference (Helio G100)") {
+            // Storage & Generated Audio Cache
+            SettingsSection(title = "Storage & Audio Cache") {
                 Text(
-                    text = "Inference Threads: ${settings.inferenceThreads}",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    text = "Recommended: 2 threads (utilizes the 2 Cortex-A76 performance cores without overheating).",
+                    "Bundled offline assets: Phonon 31M Q4_K + 42 English voices (read-only)",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Slider(
-                    value = settings.inferenceThreads.toFloat(),
-                    onValueChange = { viewModel.updateInferenceThreads(it.toInt()) },
-                    valueRange = 1f..4f,
-                    steps = 2
-                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Voice preview cache: $previewCacheSize", style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearPreviewCache {
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("Voice preview cache cleared")
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(" Clear")
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Document narration cache: $cacheSize", style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.clearDocumentCache {
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("Document audio cache cleared")
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(" Clear")
+                    }
+                }
             }
 
             HorizontalDivider()
 
-            // Audio Cache Management
-            SettingsSection(title = "Audio Cache Management") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("Current Cache Usage:", style = MaterialTheme.typography.bodyMedium)
-                    Text(cacheSize, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
+            // About & Open-Source Attribution
+            SettingsSection(title = "About Attention Reader") {
                 Text(
-                    text = "Max Cache Limit: ${settings.maxCacheSizeMb} MB",
-                    style = MaterialTheme.typography.bodyMedium
+                    "Attention Reader v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.titleSmall
                 )
-                Slider(
-                    value = settings.maxCacheSizeMb.toFloat(),
-                    onValueChange = { viewModel.updateMaxCacheSizeMb(it.toInt()) },
-                    valueRange = 50f..1000f,
-                    steps = 18
+                Text(
+                    "Fully offline document reader with on-device neural narration. No cloud uploads, telemetry, or accounts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "Engine: Phonon 31M EN Q4_K (${settings.inferenceThreads} CPU threads, 24 kHz mono) • 42 English voices",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Spacer(modifier = Modifier.height(8.dp))
-
-                OutlinedButton(
-                    onClick = {
-                        viewModel.clearAllAudioCache {
-                            coroutineScope.launch {
-                                snackbarHostState.showSnackbar("All cached audio removed")
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = MaterialTheme.colorScheme.error
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null)
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text("Clear All Cached Audio")
-                }
+                Text(
+                    "Open-Source Notices:\n" +
+                        "• Gradium Phonon 31M & xn-ptts (Apache 2.0)\n" +
+                        "• Gradium Phonon Voices (42 English embeddings, Apache 2.0, rev 48cc4f31)\n" +
+                        "• AndroidX Media3, Room, Jetpack Compose (Apache 2.0)\n" +
+                        "• PdfBox-Android (Apache 2.0)\n" +
+                        "• Google ML Kit Text Recognition (on-device Latin OCR)\n" +
+                        "• Java Native Access / JNA (LGPL 2.1 / Apache 2.0)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
-            Spacer(modifier = Modifier.height(30.dp))
+            Spacer(modifier = Modifier.height(24.dp))
         }
     }
 }
 
 @Composable
-private fun SettingsSection(title: String, content: @Composable () -> Unit) {
+private fun SettingsSection(
+    title: String,
+    content: @Composable () -> Unit
+) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = title,
@@ -318,4 +395,3 @@ private fun SettingsSection(title: String, content: @Composable () -> Unit) {
         content()
     }
 }
-

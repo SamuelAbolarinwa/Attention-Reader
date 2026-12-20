@@ -66,5 +66,17 @@ class TextSegmenterTest {
         val paragraphs = segments.map { it.paragraphIndex }.distinct()
         assertEquals(2, paragraphs.size)
     }
+
+    @Test
+    fun testPunctuationRegressionExample() {
+        val text = "Dr. Bello tested the motor at 3.14 volts. It stopped. Why?\n\nThe second trial succeeded. See Fig. 2 for the result."
+        val segments = TextSegmenter.segmentDocument("reg_doc", text)
+
+        val paragraphs = segments.map { it.paragraphIndex }.distinct()
+        assertEquals(2, paragraphs.size)
+        // Ensure Dr. and 3.14 stay intact in paragraph 0, and Fig. stays intact in paragraph 1
+        assertTrue(segments.any { it.text.contains("Dr. Bello") && it.text.contains("3.14") })
+        assertTrue(segments.any { it.text.contains("Fig. 2") && it.paragraphIndex == 1 })
+    }
 }
 

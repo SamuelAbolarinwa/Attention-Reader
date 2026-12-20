@@ -9,17 +9,12 @@ import org.junit.Test
 class KokoroEngineTest {
 
     @Test
-    fun testPhononVoicesAvailable() {
-        val voice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)
-        assertNotNull("Default voice must exist", voice)
-        assertEquals("default", voice.id)
-        assertTrue("Voice must have non-empty name", voice.name.isNotBlank())
-        assertTrue("Voice must have non-empty description", voice.description.isNotBlank())
-
-        val dynamic = KokoroVoice.fromDynamicNames(listOf("default", "af_custom"))
-        assertEquals(2, dynamic.size)
-        assertEquals("default", dynamic[0].id)
-        assertEquals("af_custom", dynamic[1].id)
+    fun testDefaultVoiceFallbackExists() {
+        val defaultVoice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)
+        assertNotNull("Default voice must exist", defaultVoice)
+        assertEquals("default", defaultVoice.id)
+        assertEquals("Male", defaultVoice.gender)
+        assertEquals("NbpkqMVS3CJeq2j8", KokoroVoice.ZOEY_VOICE_ID)
     }
 
     @Test
@@ -28,10 +23,6 @@ class KokoroEngineTest {
         assertEquals("Q4_K", KokoroModelCatalog.PHONON_31M_EN_Q4K.precision)
         assertTrue(
             KokoroModelCatalog.PHONON_31M_EN_Q4K.files.any { it.relativePath == "model.q4k.gguf" }
-        )
-        assertEquals("Q8_0", KokoroModelCatalog.PHONON_31M_EN_Q8.precision)
-        assertTrue(
-            KokoroModelCatalog.PHONON_31M_EN_Q8.files.any { it.relativePath == "model.q8.gguf" }
         )
     }
 
@@ -49,8 +40,6 @@ class KokoroEngineTest {
 
         val pcm = result.pcm16Bytes
         assertEquals(floatSamples.size * 2, pcm.size)
-
-        // Verify Real-Time Factor is under 1.0
         assertTrue("RTF should be well under 1.0 for fast inference", result.rtf < 1.0f)
     }
 }

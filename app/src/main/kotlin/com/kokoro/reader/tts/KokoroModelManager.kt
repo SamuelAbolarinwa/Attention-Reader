@@ -17,10 +17,96 @@ class KokoroModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "PhononModelManager"
+        const val BUNDLED_VARIANT_ID = "phonon_31m_en_q4k"
+        private const val ASSET_ROOT = "phonon_31m_en"
+        private const val ASSET_VERSION = "phonon_31m_en_q4k_v3_42voices"
     }
 
+    private val installLock = Any()
     private val modelsRoot = File(context.filesDir, "phonon_models").apply { mkdirs() }
     private val legacyKokoroRoot = File(context.filesDir, "kokoro_models")
+
+    /**
+     * Ensures the bundled Phonon 31M Q4_K model, manifest, and all 42 English voice embeddings
+     * are extracted from APK assets into app-owned internal storage once per asset version.
+     * Embeddings are stored in `voice_bank/` and loaded lazily on demand so startup stays fast.
+     */
+    fun ensureBundledModelInstalled(): Result<File> = synchronized(installLock) {
+        val targetDir = getModelDir(BUNDLED_VARIANT_ID)
+        val versionFile = File(targetDir, ".asset_version")
+        val voiceBankDir = File(targetDir, "voice_bank")
+
+        if (versionFile.exists() && versionFile.readText().trim() == ASSET_VERSION &&
+            isModelInstalled(BUNDLED_VARIANT_ID) &&
+            File(targetDir, "voices_manifest.json").exists() &&
+            (voiceBankDir.listFiles()?.count { it.name.endsWith(".safetensors") } ?: 0) >= 42
+        ) {
+            return Result.success(targetDir)
+        }
+
+        val stagingDir = File(modelsRoot, "${BUNDLED_VARIANT_ID}_bundled_staging")
+        return try {
+            if (stagingDir.exists()) stagingDir.deleteRecursively()
+            stagingDir.mkdirs()
+            File(stagingDir, "voice_bank").mkdirs()
+
+            val requiredBytes = 75L * 1024 * 1024
+            val avail = getAvailableStorageBytes()
+            if (avail < requiredBytes) {
+                return Result.failure(IllegalStateException("Insufficient storage to unpack bundled voice engine (${avail / (1024 * 1024)} MB free, need 75 MB)"))
+            }
+
+            val coreFiles = listOf(
+                "config.json",
+                "tokenizer.json",
+                "model.q4k.gguf",
+                "default-voice.safetensors",
+                "voices_manifest.json"
+            )
+            for (relPath in coreFiles) {
+                val outFile = File(stagingDir, relPath)
+                outFile.parentFile?.mkdirs()
+                context.assets.open("$ASSET_ROOT/$relPath").use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+            }
+
+            val voiceAssets = context.assets.list("$ASSET_ROOT/voices")
+                ?.filter { it.endsWith(".safetensors") }
+                ?: emptyList()
+            for (voiceFile in voiceAssets) {
+                val outFile = File(stagingDir, "voice_bank/$voiceFile")
+                context.assets.open("$ASSET_ROOT/voices/$voiceFile").use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+            }
+
+            File(stagingDir, ".asset_version").writeText(ASSET_VERSION)
+
+            targetDir.mkdirs()
+            // Remove legacy eager voices/ dir from v2 so ptts_new only loads default-voice at startup
+            File(targetDir, "voices").deleteRecursively()
+            voiceBankDir.mkdirs()
+            for (relPath in coreFiles + ".asset_version") {
+                File(stagingDir, relPath).copyTo(File(targetDir, relPath), overwrite = true)
+            }
+            for (voiceFile in voiceAssets) {
+                File(stagingDir, "voice_bank/$voiceFile").copyTo(File(voiceBankDir, voiceFile), overwrite = true)
+            }
+            stagingDir.deleteRecursively()
+
+            Log.i(TAG, "Bundled Phonon 31M Q4_K + ${voiceAssets.size} English voices unpacked to ${targetDir.absolutePath}")
+            Result.success(targetDir)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to unpack bundled Phonon model: ${e.message}", e)
+            stagingDir.deleteRecursively()
+            Result.failure(e)
+        }
+    }
 
     private val _downloadProgress = MutableStateFlow<ModelDownloadProgress?>(null)
     val downloadProgress: StateFlow<ModelDownloadProgress?> = _downloadProgress.asStateFlow()

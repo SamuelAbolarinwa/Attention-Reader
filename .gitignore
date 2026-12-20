@@ -14,14 +14,20 @@ local.properties
 app/libs/*.aar
 app/libs/*.jar
 
-# Model files & audio cache
+# Model files, voice embeddings, native binaries & audio cache
 *.onnx
 *.bin
 *.part
+*.gguf
+*.safetensors
+*.so
+*.apk
+*.aab
 model_cache/
 audio_cache/
 *.pcm
 *.wav
+screenshots/
 
 # Secrets & signing
 *.jks

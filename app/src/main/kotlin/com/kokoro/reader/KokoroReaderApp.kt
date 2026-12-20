@@ -57,6 +57,7 @@ class KokoroReaderApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.kokoro.reader.data.model.KokoroVoice.loadCatalog(this)
 
         database = AppDatabase.getInstance(this)
         preferences = ReaderPreferences(this)
@@ -83,23 +84,21 @@ class KokoroReaderApp : Application() {
         synchronized(this) {
             if (ttsEngine.isInitialized()) return true
 
-            val installed = modelManager.getInstalledModels()
-            if (installed.isEmpty()) {
-                Log.w(LOGCAT_TAG, "ensureTtsInitialized: No installed Kokoro models found.")
+            val unpackResult = modelManager.ensureBundledModelInstalled()
+            if (unpackResult.isFailure) {
+                Log.e(LOGCAT_TAG, "ensureTtsInitialized: Failed to unpack bundled Phonon model", unpackResult.exceptionOrNull())
                 return false
             }
 
-            val modelVariant = installed.first()
+            val modelDir = unpackResult.getOrThrow()
             val threads = runBlocking(Dispatchers.IO) {
                 preferences.settingsFlow.first().inferenceThreads
             }
-            val modelDir = modelManager.getModelDir(modelVariant.id)
-            Log.i(LOGCAT_TAG, "ensureTtsInitialized: Loading model '${modelVariant.name}' from ${modelDir.absolutePath} with $threads threads...")
+            Log.i(LOGCAT_TAG, "ensureTtsInitialized: Loading bundled Phonon 31M Q4_K from ${modelDir.absolutePath} with $threads threads...")
 
             val result = ttsEngine.initialize(modelDir, threads)
             return if (result.isSuccess) {
                 Log.i(LOGCAT_TAG, "ensureTtsInitialized: Phonon 31M initialized and ready for streaming synthesis!")
-                // Once Phonon is verified initialized, safely remove obsolete Kokoro models
                 appScope.launch(Dispatchers.IO) {
                     val recovered = modelManager.cleanObsoleteKokoroModels()
                     if (recovered > 0L) {

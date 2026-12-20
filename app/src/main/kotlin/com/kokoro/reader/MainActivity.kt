@@ -179,12 +179,12 @@ fun KokoroAppNavHost(
             is Screen.Library -> {
                 LibraryScreen(
                     viewModel = libraryViewModel,
+                    narrationCoordinator = app.narrationCoordinator,
                     onOpenDocument = { docId ->
                         activeDocumentId = docId
                         currentScreen = Screen.Reader(docId)
                     },
                     onNavigateToPasteText = { currentScreen = Screen.TextInput },
-                    onNavigateToModelManagement = { currentScreen = Screen.ModelManagement },
                     onNavigateToSettings = { currentScreen = Screen.Settings }
                 )
             }

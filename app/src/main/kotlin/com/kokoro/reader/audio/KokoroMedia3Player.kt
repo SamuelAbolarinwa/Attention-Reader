@@ -61,12 +61,12 @@ class KokoroMedia3Player(
             else -> Player.STATE_IDLE
         }
 
-        val title = coordinator.documentTitle.value.ifBlank { "Personal Reader" }
+        val title = coordinator.documentTitle.value.ifBlank { "Attention Reader" }
         val voiceName = coordinator.currentVoice.name
 
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
-            .setArtist("Personal Reader • $voiceName")
+            .setArtist("Attention Reader • $voiceName")
             .build()
 
         val mediaItem = MediaItem.Builder()
@@ -96,7 +96,7 @@ class KokoroMedia3Player(
 
         return State.Builder()
             .setAvailableCommands(commands)
-            .setPlayWhenReady(isPlaying, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlayWhenReady(isPlaying || isBuffering, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             .setPlaybackState(playerState)
             .setSeekBackIncrementMs(NarrationCoordinator.SEEK_DELTA_MS)
             .setSeekForwardIncrementMs(NarrationCoordinator.SEEK_DELTA_MS)

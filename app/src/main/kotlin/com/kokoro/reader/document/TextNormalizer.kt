@@ -19,7 +19,11 @@ object TextNormalizer {
         Pattern.compile("(?i)\\bal\\.") to "al",
         Pattern.compile("(?i)\\bSt\\.") to "Saint",
         Pattern.compile("(?i)\\bAve\\.") to "Avenue",
-        Pattern.compile("(?i)\\bRd\\.") to "Road"
+        Pattern.compile("(?i)\\bRd\\.") to "Road",
+        Pattern.compile("(?i)\\bFig\\.") to "Figure",
+        Pattern.compile("(?i)\\bEq\\.") to "Equation",
+        Pattern.compile("(?i)\\bVol\\.") to "Volume",
+        Pattern.compile("(?i)\\bCh\\.") to "Chapter"
     )
 
     private val ONES = arrayOf(

@@ -14,18 +14,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.TextFields
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,153 +32,170 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.DocumentType
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
 fun DocumentCard(
     document: DocumentItem,
     onClick: () -> Unit,
     onDelete: () -> Unit,
-    onClearCache: () -> Unit,
+    onToggleArchive: () -> Unit = {},
+    onClearCache: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showMenu by remember { mutableStateOf(false) }
 
-    Card(
+    val (coverTop, coverBottom, typeLabel) = when (document.type) {
+        DocumentType.PDF -> Triple(Color(0xFF5D2D27), Color(0xFF341815), "PDF")
+        DocumentType.DOCX -> Triple(Color(0xFF2B4B3B), Color(0xFF172B21), "DOCX")
+        DocumentType.EPUB -> Triple(Color(0xFF47335D), Color(0xFF281B36), "EPUB")
+        DocumentType.TEXT -> Triple(Color(0xFF5C4B33), Color(0xFF32281A), "TXT")
+    }
+
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable { onClick() },
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(
+        // Typographic miniature cover
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
+                .width(58.dp)
+                .height(80.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Brush.verticalGradient(listOf(coverTop, coverBottom)))
+                .padding(6.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .align(Alignment.TopStart)
             ) {
-                // Document type badge
-                val (badgeColor, typeIcon, typeLabel) = when (document.type) {
-                    DocumentType.PDF -> Triple(Color(0xFFE53935), Icons.Default.PictureAsPdf, "PDF")
-                    DocumentType.DOCX -> Triple(Color(0xFF1E88E5), Icons.Default.Description, "DOCX")
-                    DocumentType.TEXT -> Triple(Color(0xFF43A047), Icons.Default.TextFields, "TEXT")
-                }
-
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(badgeColor.copy(alpha = 0.15f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = typeIcon,
-                        contentDescription = typeLabel,
-                        modifier = Modifier.size(14.dp),
-                        tint = badgeColor
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = typeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor
-                    )
-                }
-
-                // Options Menu
-                Box {
-                    IconButton(onClick = { showMenu = true }) {
-                        Icon(
-                            imageVector = Icons.Default.MoreVert,
-                            contentDescription = "Options",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = showMenu,
-                        onDismissRequest = { showMenu = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Clear Cached Audio") },
-                            onClick = {
-                                onClearCache()
-                                showMenu = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = {
-                                Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                            },
-                            onClick = {
-                                onDelete()
-                                showMenu = false
-                            }
-                        )
-                    }
-                }
+                Text(
+                    text = typeLabel,
+                    color = Color.White,
+                    fontSize = 8.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Document Title
             Text(
                 text = document.title,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
+                color = Color(0xFFFFF4DF),
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurface
+                modifier = Modifier.align(Alignment.BottomStart)
             )
+        }
 
-            Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.width(14.dp))
 
-            // Reading Progress Bar
-            LinearProgressIndicator(
-                progress = { document.progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(RoundedCornerShape(2.5.dp)),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        // Metadata Column
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center
+        ) {
+            val subtitle = document.author?.takeIf { it.isNotBlank() }
+                ?: document.collectionName?.takeIf { it.isNotBlank() }
+            if (subtitle != null) {
                 Text(
-                    text = "${document.formattedProgress} read (${document.totalSegments} sections)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                val dateStr = SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(document.lastOpenedAt))
-                Text(
-                    text = dateStr,
+                    text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+            }
+
+            Text(
+                text = document.title.replace('_', ' '),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            val pct = (document.progress * 100).toInt()
+            val minsLeft = document.estimatedRemainingMinutes
+            val metaLine = buildString {
+                if (pct > 0) append("$pct% • ")
+                append(
+                    when {
+                        minsLeft <= 0 -> "Completed"
+                        minsLeft == 1 -> "1 min left"
+                        else -> "$minsLeft mins left"
+                    }
+                )
+            }
+            Text(
+                text = metaLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Box {
+            IconButton(
+                onClick = { showMenu = true },
+                modifier = Modifier.size(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "Document options",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text(if (document.isArchived) "Unarchive" else "Archive") },
+                    leadingIcon = {
+                        Icon(
+                            if (document.isArchived) Icons.Default.Unarchive else Icons.Default.Archive,
+                            contentDescription = null
+                        )
+                    },
+                    onClick = {
+                        onToggleArchive()
+                        showMenu = false
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Remove from library", color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    },
+                    onClick = {
+                        onDelete()
+                        showMenu = false
+                    }
                 )
             }
         }
     }
 }
-

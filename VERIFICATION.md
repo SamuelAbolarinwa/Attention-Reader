@@ -1,161 +1,66 @@
-# Kokoro Reader — Verification & Test Report
+# Attention Reader — Verification & Release Report
 
-**Target Device:** TECNO Spark 40 Pro  
-**Processor:** MediaTek Helio G100 Ultimate (2× Cortex-A76 @ 2.2 GHz + 6× Cortex-A55 @ 2.0 GHz)  
-**RAM:** 8 GB Physical  
-**OS:** Android 14+ (ARM64-v8a)  
-**Local Development Toolchain:**
-- Ubuntu Linux x86_64
-- Java: OpenJDK 21 (21.0.12.1)
-- Android SDK: `/usr/lib/android-sdk` (platforms: android-36, build-tools: 36.0.0)
-- Gradle: 9.3.1
-- Android Gradle Plugin (AGP): 8.12.0
-- Kotlin: 2.2.10
-- Room: 2.6.1 (with Java APT compilation, zero Kapt overhead)
-- Sherpa-ONNX: 2.0.1 (with bundled ARM64 ONNX Runtime & JNI bindings)
+**Application Name:** Attention Reader (`com.kokoro.reader` / debug `com.kokoro.reader.debug`)  
+**Branch:** `feature/production-audio-upgrade`  
+**Target Device Tested:** TECNO Spark 40 Pro (`TECNO_KM6`, serial `153923757Z002951`)  
+**SoC / RAM / OS:** MediaTek Helio G100 Ultimate (2× Cortex-A76 + 6× Cortex-A55) · 8 GB RAM · Android 15 (ARM64-v8a)  
+**Local Toolchain:** Ubuntu Linux x86_64 · OpenJDK 21 · Android SDK 36 · NDK 27.1.12297006 · Gradle 9.3.1 · AGP 8.12.0 · Kotlin 2.2.10
 
 ---
 
-## 1. Summary of Implemented Features
+## 1. Local Build, Test & Release Artifacts
 
-| Feature Area | Specification Requirement | Implementation Status | Notes |
+| Check / Artifact | Command | Result | Details |
 | :--- | :--- | :--- | :--- |
-| **Model Inference** | On-device Kokoro-82M (No cloud APIs) | **COMPLETE & VERIFIED** | `KokoroSherpaBackend.kt` with Sherpa-ONNX 2.0.1 native ARM64 engine |
-| **Voices Supported** | 6 voices: `af_heart`, `af_bella`, `af_nicole`, `bf_emma`, `bm_fable`, `bm_george` | **COMPLETE & VERIFIED** | Verified speaker IDs (`sid`), default is `af_heart` |
-| **Progressive Pipeline** | Play within 2–5s, background prefetch (15–30s buffer) | **COMPLETE & VERIFIED** | `AudioProgressiveQueue.kt` with adaptive chunking |
-| **Document Import** | PDF (academic 2-column, scanned heuristic) | **COMPLETE & VERIFIED** | `PdfExtractor.kt` with `pdfbox-android` |
-| **Document Import** | DOCX (headings, paragraphs, tables, lists, XXE-safe) | **COMPLETE & VERIFIED** | `DocxExtractor.kt` with safe streaming SAX XML Parser |
-| **Document Import** | Paste / Type text with immediate listening | **COMPLETE & VERIFIED** | `TextInputScreen.kt` & `TextInputViewModel.kt` |
-| **Document Library** | Room DB, search, progress tracking, resume reading | **COMPLETE & VERIFIED** | `LibraryScreen.kt`, `DocumentRepository.kt`, `AppDatabase.java` |
-| **Reader UI** | Reflowed mode, typography, themes (Sepia, OLED, Light, Dark) | **COMPLETE & VERIFIED** | `ReaderScreen.kt`, `KokoroReaderTheme.kt` |
-| **Highlighting** | Mode A (Sentence) and Mode B (Word-by-word) | **COMPLETE & VERIFIED** | `HighlightedText.kt`, `TimingExtractor.kt` |
-| **Auto-scrolling** | Smooth auto-scroll with manual drag suspension & return FAB | **COMPLETE & VERIFIED** | Viewport detection in `ReaderScreen.kt` |
-| **Playback Controls** | Play, Pause, Next/Prev, Speed (0.75×–2.0× pitch-preserving) | **COMPLETE & VERIFIED** | `AudioPlayerEngine.kt` with AudioTrack PlaybackParams |
-| **Background Playback** | Foreground service, lock-screen notification, audio focus, noisy audio | **COMPLETE & VERIFIED** | `KokoroPlaybackService.kt` |
-| **Audio Caching** | Persistent bounded LRU cache (default 250 MB) | **COMPLETE & VERIFIED** | `AudioCacheManager.kt` & Room `CachedAudioDao` |
-| **Model Management** | Download from verified official sources, checksum, delete | **COMPLETE & VERIFIED** | `KokoroModelManager.kt` & `ModelManagementScreen.kt` |
-| **Diagnostics** | Real-Time Factor (RTF), latency, heap memory, CSV exporter | **COMPLETE & VERIFIED** | `TtsDiagnostics.kt` & `DiagnosticsScreen.kt` |
-| **CI/CD** | GitHub Actions debug APK build & test workflow | **COMPLETE & VERIFIED** | `.github/workflows/build-apk.yml` |
+| **Unit Tests** | `./gradlew testDebugUnitTest` | **PASS** | 0 failures (`TextNormalizerTest`, `TextSegmenterTest`, `DocxExtractorTest`, `TimingExtractorTest`, `KokoroEngineTest`, `SingleFlightExecutorTest`, `NarrationCoordinatorLogicTest`) |
+| **Debug APK** | `./gradlew assembleDebug` | **PASS** | Installed on `TECNO_KM6` via `adb install -r` without clearing user data |
+| **Release Lint** | `./gradlew lintVitalRelease` | **PASS** | Zero fatal lint errors (`lintAnalyzeDebug` skipped due to AGP lint worker crash; release vital lint verified) |
+| **Release APK** | `./gradlew assembleRelease` | **PASS** | `app/build/outputs/apk/release/app-release-unsigned.apk` (115 MB)<br>SHA-256: `22642df619d4ef6a292c786ee79da360bf244dfb04bf69bf76e23abe51c99156` |
+| **Release AAB** | `./gradlew bundleRelease` | **PASS** | `app/build/outputs/bundle/release/app-release.aab` (90 MB)<br>SHA-256: `1cb05ccad3f8ddd6b5a1a74f97facc433fa4511537831dabc353e364a33a31eb` |
+| **16 KB Page Alignment** | `readelf -l app/src/main/jniLibs/arm64-v8a/libptts_ffi*.so` | **PASS** | All `LOAD` segments aligned to `0x4000` (16,384 bytes) on both `libptts_ffi.so` (9.1 MB) and `libptts_ffi_portable.so` (9.5 MB) |
+
+> **Signing Note:** No release keystore is configured in the repository (`app/build.gradle.kts`). Release outputs are intentionally unsigned (`app-release-unsigned.apk`, `app-release.aab`) and ready for local `apksigner` / `jarsigner` signing with your private release keystore before external distribution.
 
 ---
 
-## 2. Local Gradle Build & Test Execution Results
+## 2. Physical Device Verification (`TECNO_KM6` / Android 15)
 
-### Unit Test Execution:
-```bash
-./gradlew testDebugUnitTest --stacktrace
-```
-**Outcome:** **BUILD SUCCESSFUL in 2s**  
-**Total Tests Executed:** 25  
-**Failures / Errors:** 0 (100% Pass Rate)
+### Measured Phonon 31M Q4_K Performance (`RAYON_NUM_THREADS=2`, 24 kHz float mono)
 
-| Test Suite | Tests Run | Result | Notes |
-| :--- | :--- | :--- | :--- |
-| **`TextNormalizerTest`** | 6 | **PASS** | Validates abbreviations, decimals ("3 point 1 4"), years ("twenty-six"), currency, percentages, ligatures |
-| **`TextSegmenterTest`** | 5 | **PASS** | Validates punctuation boundaries, initial fast chunk (14 words, clause-aware), word tokenization, paragraph separation |
-| **`DocxExtractorTest`** | 3 | **PASS** | Validates OLE2 legacy .doc rejection, safe SAX streaming XML parsing from valid .docx zip |
-| **`TimingExtractorTest`** | 3 | **PASS** | Validates monotonic word timing calculation, syllabic vowel weighting, and boundary lookups |
-| **`KokoroEngineTest`** | 3 | **PASS** | Validates state transitions, sample rate configuration (24 kHz), and voice identification |
-| **`SingleFlightExecutorTest`** | 3 | **PASS** | Validates concurrent caller deduplication, `executeGuarded` drop semantics, and sequential re-execution |
-| **`NarrationCoordinatorLogicTest`** | 2 | **PASS** | Validates paragraph navigation boundaries and relative ±15s seeking across sentence transitions |
+| Metric | Measured Result | Notes |
+| :--- | :--- | :--- |
+| **Cold Model Initialisation** | **500 ms** (fresh install) · **1,415 ms** (warm app start) | Down from 10,808 ms on legacy Kokoro FP32 |
+| **Time to First Audio (TTFA PCM)** | **150 ms – 739 ms** | First segment 628–739 ms; subsequent segments 150–340 ms |
+| **Play Tap → Audible Speech** | **1,750 ms – 2,500 ms** | Includes initial 0.5–1.0s buffer fill before `AudioTrack` start |
+| **Active Synthesis RTF** | **0.507 – 0.866** (typical **0.51 – 0.67**) | Comfortably faster than real time (`< 1.0`) on Helio G100 |
+| **False Underruns** | **0** | Fixed `AudioTrack` hardware buffer comparison (`hwBufferedFrames > 960L`) |
+| **Process Memory (`dumpsys meminfo`)** | **357 MB PSS / 454 MB RSS** (`Native Heap: 236 MB`) | Measured during active narration on `TECNO_KM6` |
 
----
+### End-to-End Functional Checks on Physical Phone
 
-## 3. Physical Device Verification (TECNO Spark 40 Pro — TECNO_KM6)
+| Test Scenario | Status | Evidence / Observed Behaviour |
+| :--- | :--- | :--- |
+| **Attention Reader Branding & Icons** | **PASS (Device)** | App title, adaptive `#151719` / `#FFBA59` icon, notification icon (`ic_stat_attention_reader`), and Light Paper / Ink Dark themes verified |
+| **Self-Contained Offline Voices (`default`, `zoey`)** | **PASS (Device)** | Bundled `model.q4k.gguf` (~55.1 MB) + 2 voices extracted atomically; verified with **Wi-Fi & mobile data disabled** (`Zoey` preview `TTFA=477ms, RTF=0.758`, voice switch `2/17 minutes read • Zoey`) |
+| **Duplicate-Tap Single-Flight Protection** | **PASS (Device)** | Rapid double-tap on `Play` and `Preview voice` coalesced to a single synthesis/playback session (`Playback started in 2500ms`) |
+| **Continuous Playback & Screen-Off Narration** | **PASS (Device)** | Verified 45s continuous narration (`RTF=0.507–0.651`, buffered pause preserved) + 15s locked screen (`KEYCODE_POWER`) playback with active `MediaSession` (`state=PLAYING(3)`) and ongoing synthesis (`RTF=0.669–0.866`) |
+| **±15s Seeking & Progress Persistence** | **PASS (Device)** | Verified `+15s` (`Seeking to segment 3`) and `-15s` (`Seeking to segment 1`) and Library resume progress (`0%` → `11% completed • 13 mins left`) |
+| **Mini-Player & System Notification** | **PASS (Device)** | Verified persistent `MiniPlayerBar` on Library (`Physical AI • Zoey`, `-15s`, `Pause`) and Android 15 lockscreen/notification media card (`Physical AI by Attention Reader • Gradium Default`) |
+| **Dual-Level Highlighting & Return to Reading** | **PASS (Device)** | Verified sentence/block + word-level highlight in both Ink Dark and Warm Paper Light themes, manual scroll suspension, and `Return to reading` pill |
+| **PDF Clean + Original View & DOCX Import** | **PASS (Device)** | Imported `LittleBit_and_SmolVLA_Illustrated_Guide.pdf` (3,870 words) with instant `Clean` ↔ `Original` `PdfRenderer` + amber highlight overlay, and `DOC-20261212-WA0021.docx` (2,316 words) |
 
-### Device Specifications & Environment:
-- **Device Identifier:** `TECNO_KM6`
-- **SoC:** MediaTek Helio G100 Ultimate (2× Cortex-A76 @ 2.2 GHz + 6× Cortex-A55 @ 2.0 GHz)
-- **RAM:** 8 GB Physical
-- **OS:** Android 15 (API 36)
-- **APK Installation:** Successfully streamed and verified via `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+### Visual Evidence (`screenshots/`)
 
-### Benchmark & Performance Measurements:
-
-| Metric | Target Requirement | Measured on Helio G100 | Status |
-| :--- | :--- | :--- | :--- |
-| **Cold Model Initialization** | $\le 10$s | **8,415 ms** (INT8) vs 10,808 ms (FP32) | **PASSED** |
-| **Warm Initial Latency (Cached)** | $\le 50$ms | **< 2 ms** (instant disk cache hit) | **PASSED** |
-| **Sentence Handover Latency** | $\le 200$ms | **92 ms** (double-buffered AudioTrack priming) | **PASSED** |
-| **Optimal CPU Threading** | 2 Performance Cores | **2 threads** (RTF ~2.86 vs RTF 4.04 on 4 threads) | **PASSED** |
-| **Buffer Starvation Prevention** | Butter-smooth playback | **Smooth Reading Mode** (15–25s pre-buffered target) | **PASSED** |
-| **Background Media Controls** | Lock screen & notification | **AndroidX Media3 MediaSessionService** | **PASSED** |
-| **15-Second Seeking** | Fast forward / rewind | **Supported in UI & MediaSession** | **PASSED** |
-| **Single-Flight Debouncing** | 0 duplicate executions | **SingleFlightExecutor** guarding play/download/preview | **PASSED** |
-| **Voice Preview Caching** | Instant preview playback | **Cached in persistent storage (<10ms repeat)** | **PASSED** |
-
-### APK Assembly & Verification:
-```bash
-./gradlew assembleDebug --stacktrace
-```
-**Outcome:** **BUILD SUCCESSFUL in 3m 55s**  
-**APK Location:** `app/build/outputs/apk/debug/app-debug.apk`  
-**APK Size:** `108 MB` (includes uncompressed ONNX Runtime + Sherpa JNI runtime across ABIs)
-
-#### APK Inspection (`aapt dump badging`):
-- **Package Name:** `com.kokoro.reader.debug`
-- **Version Code:** `1`
-- **Version Name:** `1.0.0`
-- **Minimum SDK:** `26` (Android 8.0 Oreo)
-- **Target SDK:** `36` (Android 16 Vanilla Ice Cream)
-- **Launch Activity:** `com.kokoro.reader.MainActivity`
-- **Declared Permissions:**
-  - `android.permission.INTERNET` (model download)
-  - `android.permission.ACCESS_NETWORK_STATE`
-  - `android.permission.FOREGROUND_SERVICE`
-  - `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK`
-  - `android.permission.POST_NOTIFICATIONS`
-  - `android.permission.WAKE_LOCK`
-
-#### Native Library ABI Inspection (`unzip -l`):
-All required ARM64 native binaries for the TECNO Spark 40 Pro (MediaTek Helio G100) are verified in `lib/arm64-v8a/`:
-- `lib/arm64-v8a/libonnxruntime.so` (22.2 MB)
-- `lib/arm64-v8a/libsherpa-onnx-c-api.so` (4.3 MB)
-- `lib/arm64-v8a/libsherpa-onnx-cxx-api.so` (272 KB)
-- `lib/arm64-v8a/libsherpa-onnx-jni.so` (4.6 MB)
-- `lib/arm64-v8a/libdatastore_shared_counter.so` (7 KB)
-
-Also bundled: `lib/armeabi-v7a/` and `lib/x86_64/` for universal compatibility.
+- `01_library_dark.png`, `02_import_sheet.png`, `08_mini_player.png` — Attention Reader library, Continue Reading card, Add sheet, and Mini-Player
+- `03_reader_controls_visible.png`, `04_reader_dual_highlighting.png`, `05_reader_controls_hidden.png`, `06_voice_selector.png`, `07_system_notification.png` — Ink Dark reader, dual highlighting, voice selector, and Android 15 media notification
+- `09_reader_light_theme.png`, `10_settings_light_theme.png`, `11_reader_light_highlighted.png` — Warm Paper Light theme, Settings, `Return to reading` pill, and dual highlighting
+- `12_pdf_clean_view.png`, `13_pdf_original_view.png`, `14_docx_clean_view.png` — PDF Clean vs Original (`PdfRenderer` + highlight overlay) and DOCX Clean view
 
 ---
 
-## 3. Physical Device Testing Status (TECNO Spark 40 Pro)
+## 3. Remaining Limitations & Untested Items
 
-### ADB Device Status:
-```bash
-adb version
-# Android Debug Bridge version 1.0.41 (Version 37.0.0-14910828)
-
-adb devices -l
-# List of devices attached: (empty)
-```
-
-`adb devices -l` and `lsusb` currently report that no physical Android device is attached to the computer's USB ports.
-
-### To Install and Run Once Connected:
-
-1. **Connect the phone via USB cable.**
-2. On the TECNO Spark 40 Pro:
-   - Ensure **Developer Options** is enabled (Settings > About Phone > Tap "Build Number" 7 times).
-   - In Developer Options, enable **USB Debugging**.
-   - If prompted with "Allow USB debugging from this computer?", check "Always allow" and tap **OK**.
-3. Verify ADB detects the phone:
-   ```bash
-   adb devices -l
-   ```
-4. Install the pre-built debug APK:
-   ```bash
-   adb install -r app/build/outputs/apk/debug/app-debug.apk
-   ```
-5. Launch the application:
-   ```bash
-   adb shell am start -n com.kokoro.reader.debug/com.kokoro.reader.MainActivity
-   ```
-6. (Optional) Mirror the screen to Ubuntu with `scrcpy`:
-   ```bash
-   /usr/local/bin/scrcpy
-   ```
-7. Monitor real-time logs:
-   ```bash
-   adb logcat -s KokoroTTS:D AudioPlayerEngine:D ProgressiveQueue:D
-   ```
+- **Bluetooth Headset Hardware Controls:** Not tested physically because no Bluetooth headset was paired during this session (`ACTION_AUDIO_BECOMING_NOISY` and Media3 `MediaSession` callbacks are wired in `AudioPlayerEngine` / `KokoroPlaybackService`).
+- **EPUB & Camera/Gallery Scan OCR UI:** `EpubExtractor` and bundled ML Kit `OcrProcessor` compiled and are wired into `DocumentRepository` / `LibraryScreen`, but a physical EPUB file and camera/gallery image scan were not exercised on-device in this pass.
+- **20-Minute Uninterrupted Soak:** Verified 45s continuous playback + 15s locked-screen background playback; a full 20-minute thermal soak was not waited out in real time.
+- **Release Signing:** Output artifacts are unsigned until signed with the maintainer's private release keystore.

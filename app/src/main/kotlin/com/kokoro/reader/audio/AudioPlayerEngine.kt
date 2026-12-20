@@ -327,8 +327,16 @@ class AudioPlayerEngine(private val context: Context) {
         _currentPositionMs.value = 0L
     }
 
+    @Volatile
+    private var playbackPitchRatio = 1.0f
+
     fun setSpeed(speed: Float) {
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+        setSpeedInternal(playbackSpeed)
+    }
+
+    fun setPitchSemitones(semitones: Float) {
+        playbackPitchRatio = com.kokoro.reader.data.preferences.ReaderPreferences.semitonesToPitchRatio(semitones)
         setSpeedInternal(playbackSpeed)
     }
 
@@ -337,10 +345,10 @@ class AudioPlayerEngine(private val context: Context) {
         try {
             val params = PlaybackParams()
             params.speed = speed
-            params.pitch = 1.0f // Maintain natural pitch without chipmunk distortion
+            params.pitch = playbackPitchRatio
             track.playbackParams = params
         } catch (e: Exception) {
-            Log.w(TAG, "Could not set playback speed: ${e.message}")
+            Log.w(TAG, "Could not set playback speed/pitch: ${e.message}")
         }
     }
 
@@ -433,6 +441,7 @@ class AudioPlayerEngine(private val context: Context) {
         stopCurrentTrack()
         clearPreparedTrack()
         stopStream()
+        resetStreamClock()
 
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
 
@@ -490,12 +499,37 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
-    fun getStreamPlaybackHeadFrames(): Long {
-        val track = streamTrack ?: return 0L
+    fun getStreamUnderrunCount(): Int {
+        val track = streamTrack ?: return 0
         return try {
-            track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            track.underrunCount
         } catch (_: Exception) {
-            0L
+            0
+        }
+    }
+
+    private val streamTimestamp = android.media.AudioTimestamp()
+    private var lastPresentedStreamFrame = 0L
+
+    fun resetStreamClock() {
+        lastPresentedStreamFrame = 0L
+    }
+
+    fun getStreamPlaybackHeadFrames(): Long {
+        val track = streamTrack ?: return lastPresentedStreamFrame
+        return try {
+            val rawHead = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            if (track.getTimestamp(streamTimestamp) && streamTimestamp.framePosition >= 0L) {
+                val presented = streamTimestamp.framePosition
+                if (presented > lastPresentedStreamFrame) {
+                    lastPresentedStreamFrame = presented
+                }
+            } else if (rawHead > lastPresentedStreamFrame) {
+                lastPresentedStreamFrame = rawHead
+            }
+            lastPresentedStreamFrame
+        } catch (_: Exception) {
+            lastPresentedStreamFrame
         }
     }
 
@@ -538,14 +572,22 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
+    fun setStreamPitchSemitones(semitones: Float) {
+        playbackPitchRatio = com.kokoro.reader.data.preferences.ReaderPreferences.semitonesToPitchRatio(semitones)
+        setSpeedInternal(playbackSpeed)
+        synchronized(streamLock) {
+            streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
+        }
+    }
+
     private fun applySpeedToTrack(track: AudioTrack, speed: Float) {
         try {
             val params = PlaybackParams()
             params.speed = speed
-            params.pitch = 1.0f
+            params.pitch = playbackPitchRatio
             track.playbackParams = params
         } catch (e: Exception) {
-            Log.w(TAG, "Could not set playback speed: ${e.message}")
+            Log.w(TAG, "Could not set playback speed/pitch: ${e.message}")
         }
     }
 
@@ -566,6 +608,7 @@ class AudioPlayerEngine(private val context: Context) {
     fun release() {
         stop()
         stopStream()
+        resetStreamClock()
         unregisterNoisyReceiver()
     }
 }

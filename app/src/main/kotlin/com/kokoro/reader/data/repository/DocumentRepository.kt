@@ -1,16 +1,24 @@
 package com.kokoro.reader.data.repository
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.kokoro.reader.data.db.AppDatabase
 import com.kokoro.reader.data.db.BookmarkEntity
 import com.kokoro.reader.data.db.DocumentEntity
+import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.Bookmark
+import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.DocumentType
+import com.kokoro.reader.data.model.NormalizedRect
+import com.kokoro.reader.data.model.SourceAnchor
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.document.DocxExtractor
+import com.kokoro.reader.document.EpubExtractor
+import com.kokoro.reader.document.OcrProcessor
 import com.kokoro.reader.document.PdfExtractor
 import com.kokoro.reader.document.TextSegmenter
 import kotlinx.coroutines.CoroutineScope
@@ -22,8 +30,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 
 class DocumentRepository(
@@ -32,6 +43,8 @@ class DocumentRepository(
 ) {
     private val documentsDir = File(context.filesDir, "documents").apply { mkdirs() }
     private val textDir = File(context.filesDir, "text_content").apply { mkdirs() }
+    private val blocksDir = File(context.filesDir, "blocks").apply { mkdirs() }
+    private val imagesDir = File(context.filesDir, "doc_images").apply { mkdirs() }
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
     private val _documents = MutableStateFlow<List<DocumentItem>>(emptyList())
@@ -53,7 +66,10 @@ class DocumentRepository(
     fun searchDocumentsFlow(query: String): Flow<List<DocumentItem>> =
         _documents.map { list ->
             if (query.isBlank()) list
-            else list.filter { it.title.contains(query, ignoreCase = true) }
+            else list.filter {
+                it.title.contains(query, ignoreCase = true) ||
+                    (it.author?.contains(query, ignoreCase = true) == true)
+            }
         }
 
     suspend fun getDocumentById(id: String): DocumentItem? = withContext(Dispatchers.IO) {
@@ -61,15 +77,38 @@ class DocumentRepository(
     }
 
     suspend fun savePastedText(title: String, text: String): DocumentItem = withContext(Dispatchers.IO) {
+        val contentHash = sha256(text.toByteArray(Charsets.UTF_8))
+        val existing = database.documentDao().getDocumentByContentHash(contentHash)
+        if (existing != null) {
+            return@withContext existing.toDomain()
+        }
+
         val id = UUID.randomUUID().toString()
         val textFile = File(textDir, "$id.txt")
         textFile.writeText(text, Charsets.UTF_8)
 
-        val segments = TextSegmenter.segmentDocument(id, text)
+        val blocks = text.split(Regex("""\r?\n\s*\r?\n"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapIndexed { idx, para ->
+                DocumentBlock(
+                    id = "${id}_txt_$idx",
+                    documentId = id,
+                    orderIndex = idx,
+                    type = BlockType.PARAGRAPH,
+                    displayText = para,
+                    speakableText = para,
+                    anchor = SourceAnchor()
+                )
+            }
+        saveBlocks(id, blocks)
+
+        val segments = TextSegmenter.segmentBlocks(id, blocks)
+        val totalWords = segments.sumOf { it.wordCount }
 
         val document = DocumentItem(
             id = id,
-            title = if (title.isNotBlank()) title else "Pasted Text ${System.currentTimeMillis() / 1000}",
+            title = if (title.isNotBlank()) title.trim() else "Pasted Text",
             type = DocumentType.TEXT,
             filePath = textFile.absolutePath,
             uriString = null,
@@ -78,12 +117,67 @@ class DocumentRepository(
             progress = 0f,
             createdAt = System.currentTimeMillis(),
             lastOpenedAt = System.currentTimeMillis(),
-            fileSizeBytes = textFile.length()
+            fileSizeBytes = textFile.length(),
+            contentHash = contentHash,
+            wordCount = totalWords
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
         refreshDocuments()
         document
+    }
+
+    suspend fun importOcrFromBitmap(bitmap: Bitmap, title: String = "Scanned Text"): Result<DocumentItem> =
+        withContext(Dispatchers.IO) {
+            try {
+                val docId = UUID.randomUUID().toString()
+                val blocks = OcrProcessor.recognizeBitmapBlocks(bitmap, docId, 0, 0)
+                val extracted = blocks.joinToString("\n\n") { it.displayText }.trim()
+                if (extracted.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("No readable text found in scanned image."))
+                }
+
+                val textFile = File(textDir, "$docId.txt")
+                textFile.writeText(extracted, Charsets.UTF_8)
+                saveBlocks(docId, blocks)
+                val segments = TextSegmenter.segmentBlocks(docId, blocks)
+                val contentHash = sha256(extracted.toByteArray(Charsets.UTF_8))
+
+                val doc = DocumentItem(
+                    id = docId,
+                    title = title,
+                    type = DocumentType.TEXT,
+                    filePath = textFile.absolutePath,
+                    totalSegments = segments.size,
+                    createdAt = System.currentTimeMillis(),
+                    lastOpenedAt = System.currentTimeMillis(),
+                    fileSizeBytes = textFile.length(),
+                    contentHash = contentHash,
+                    wordCount = segments.sumOf { it.wordCount }
+                )
+                database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
+                refreshDocuments()
+                Result.success(doc)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun importOcrFromImageUri(uri: Uri): Result<DocumentItem> = withContext(Dispatchers.IO) {
+        try {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@withContext Result.failure(IllegalStateException("Could not open image stream."))
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: return@withContext Result.failure(IllegalStateException("Could not decode image."))
+            try {
+                val name = queryDisplayName(uri)?.substringBeforeLast('.') ?: "Scanned Page"
+                importOcrFromBitmap(bmp, name)
+            } finally {
+                bmp.recycle()
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     suspend fun importDocumentFromUri(uri: Uri): Result<DocumentItem> = withContext(Dispatchers.IO) {
@@ -94,18 +188,19 @@ class DocumentRepository(
             val type = when {
                 fileName.endsWith(".pdf", ignoreCase = true) -> DocumentType.PDF
                 fileName.endsWith(".docx", ignoreCase = true) -> DocumentType.DOCX
+                fileName.endsWith(".epub", ignoreCase = true) -> DocumentType.EPUB
                 fileName.endsWith(".doc", ignoreCase = true) -> {
                     return@withContext Result.failure(
-                        IllegalArgumentException("Legacy binary .doc files are not supported. Please convert the document to .docx format.")
+                        IllegalArgumentException("Legacy binary .doc files are not supported. Please convert the document to .docx or .pdf.")
                     )
                 }
                 else -> DocumentType.TEXT
             }
 
-            // Copy file into app-private storage
             val ext = when (type) {
                 DocumentType.PDF -> ".pdf"
                 DocumentType.DOCX -> ".docx"
+                DocumentType.EPUB -> ".epub"
                 DocumentType.TEXT -> ".txt"
             }
             val privateFile = File(documentsDir, "$docId$ext")
@@ -115,7 +210,14 @@ class DocumentRepository(
                 }
             } ?: return@withContext Result.failure(IllegalStateException("Could not open stream for selected document."))
 
-            // Check if user accidentally selected a legacy DOC file renamed to DOCX
+            // Content SHA-256 deduplication so re-opening the same file doesn't duplicate library rows
+            val fileHash = sha256File(privateFile)
+            val existing = database.documentDao().getDocumentByContentHash(fileHash)
+            if (existing != null) {
+                privateFile.delete()
+                return@withContext Result.success(existing.toDomain())
+            }
+
             if (type == DocumentType.DOCX) {
                 val header = ByteArray(8)
                 privateFile.inputStream().use { it.read(header) }
@@ -127,43 +229,69 @@ class DocumentRepository(
                 }
             }
 
-            // Extract text
-            val extractedText = when (type) {
+            val docImageDir = File(imagesDir, docId)
+            var extractedTitle: String? = null
+            var extractedAuthor: String? = null
+            val blocks: List<DocumentBlock>
+            val extractedText: String
+
+            when (type) {
                 DocumentType.PDF -> {
                     PdfExtractor.init(context)
-                    privateFile.inputStream().use { stream ->
-                        val result = PdfExtractor.extractText(stream)
-                        if (result.isScanned && result.text.isBlank()) {
-                            return@withContext Result.failure(
-                                IllegalStateException("This PDF appears to contain scanned images with no extractable text.")
-                            )
-                        }
-                        result.text
-                    }
+                    val res = PdfExtractor.extractBlocks(privateFile, docId, enableOcrFallback = true)
+                    blocks = res.blocks
+                    extractedText = res.plainText
                 }
                 DocumentType.DOCX -> {
-                    privateFile.inputStream().use { stream ->
-                        DocxExtractor.extractText(stream)
+                    val res = privateFile.inputStream().use { stream ->
+                        DocxExtractor.extractBlocks(stream, docId, docImageDir)
                     }
+                    blocks = res.blocks
+                    extractedText = res.plainText
+                }
+                DocumentType.EPUB -> {
+                    val res = privateFile.inputStream().use { stream ->
+                        EpubExtractor.extract(stream, docId, docImageDir)
+                    }
+                    extractedTitle = res.title
+                    extractedAuthor = res.author
+                    blocks = res.blocks
+                    extractedText = res.plainText
                 }
                 DocumentType.TEXT -> {
-                    privateFile.readText(Charsets.UTF_8)
+                    val raw = privateFile.readText(Charsets.UTF_8)
+                    extractedText = raw
+                    blocks = raw.split(Regex("""\r?\n\s*\r?\n"""))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .mapIndexed { idx, para ->
+                            DocumentBlock(
+                                id = "${docId}_txt_$idx",
+                                documentId = docId,
+                                orderIndex = idx,
+                                type = BlockType.PARAGRAPH,
+                                displayText = para,
+                                speakableText = para,
+                                anchor = SourceAnchor()
+                            )
+                        }
                 }
             }
 
-            if (extractedText.isBlank()) {
+            if (extractedText.isBlank() && blocks.none { it.speakableText.isNotBlank() }) {
+                privateFile.delete()
                 return@withContext Result.failure(
                     IllegalStateException("No readable text could be extracted from this document.")
                 )
             }
 
-            // Save extracted plain text into textDir for ultra-fast reading retrieval
             val textFile = File(textDir, "$docId.txt")
             textFile.writeText(extractedText, Charsets.UTF_8)
+            saveBlocks(docId, blocks)
 
-            val segments = TextSegmenter.segmentDocument(docId, extractedText)
-
-            val cleanTitle = fileName.substringBeforeLast(".")
+            val segments = TextSegmenter.segmentBlocks(docId, blocks)
+            val totalWords = segments.sumOf { it.wordCount }
+            val cleanTitle = extractedTitle?.takeIf { it.isNotBlank() } ?: fileName.substringBeforeLast(".")
 
             val document = DocumentItem(
                 id = docId,
@@ -176,7 +304,10 @@ class DocumentRepository(
                 progress = 0f,
                 createdAt = System.currentTimeMillis(),
                 lastOpenedAt = System.currentTimeMillis(),
-                fileSizeBytes = privateFile.length()
+                fileSizeBytes = privateFile.length(),
+                author = extractedAuthor,
+                contentHash = fileHash,
+                wordCount = totalWords
             )
 
             database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
@@ -187,7 +318,49 @@ class DocumentRepository(
         }
     }
 
+    suspend fun loadDocumentBlocks(documentId: String): List<DocumentBlock> = withContext(Dispatchers.IO) {
+        val blocksFile = File(blocksDir, "$documentId.json")
+        val v2Marker = File(blocksDir, "$documentId.v2")
+        if (blocksFile.exists()) {
+            try {
+                val raw = parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
+                if (v2Marker.exists()) return@withContext raw
+                val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(raw)
+                saveBlocks(documentId, repaired)
+                v2Marker.writeText("2")
+                return@withContext repaired
+            } catch (_: Exception) {}
+        }
+        // Legacy fallback for documents imported before structured blocks were persisted
+        val textFile = File(textDir, "$documentId.txt")
+        if (!textFile.exists()) return@withContext emptyList()
+        val text = textFile.readText(Charsets.UTF_8)
+        val legacyBlocks = text.split(Regex("""\r?\n\s*\r?\n"""))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .mapIndexed { idx, para ->
+                DocumentBlock(
+                    id = "${documentId}_legacy_$idx",
+                    documentId = documentId,
+                    orderIndex = idx,
+                    type = BlockType.PARAGRAPH,
+                    displayText = para,
+                    speakableText = para,
+                    anchor = SourceAnchor()
+                )
+            }
+        val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(legacyBlocks)
+        saveBlocks(documentId, repaired)
+        v2Marker.writeText("2")
+        repaired
+    }
+
     suspend fun loadDocumentSegments(documentId: String): List<TextSegment> = withContext(Dispatchers.IO) {
+        val blocks = loadDocumentBlocks(documentId)
+        if (blocks.isNotEmpty()) {
+            val segs = TextSegmenter.segmentBlocks(documentId, blocks)
+            if (segs.isNotEmpty()) return@withContext segs
+        }
         val textFile = File(textDir, "$documentId.txt")
         if (!textFile.exists()) return@withContext emptyList()
         val text = textFile.readText(Charsets.UTF_8)
@@ -206,11 +379,23 @@ class DocumentRepository(
         refreshDocuments()
     }
 
+    suspend fun setArchived(documentId: String, archived: Boolean) = withContext(Dispatchers.IO) {
+        database.documentDao().setArchived(documentId, archived)
+        refreshDocuments()
+    }
+
+    suspend fun setCollection(documentId: String, collectionName: String?) = withContext(Dispatchers.IO) {
+        database.documentDao().setCollection(documentId, collectionName)
+        refreshDocuments()
+    }
+
     suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {
         val doc = database.documentDao().getDocumentById(documentId)
         doc?.let {
             File(it.filePath).delete()
             File(textDir, "$documentId.txt").delete()
+            File(blocksDir, "$documentId.json").delete()
+            File(imagesDir, documentId).deleteRecursively()
             database.cachedAudioDao().deleteByDocumentId(documentId)
             database.bookmarkDao().deleteAllBookmarksForDocument(documentId)
             database.documentDao().deleteDocumentById(documentId)
@@ -254,6 +439,105 @@ class DocumentRepository(
         if (documentId != null) {
             refreshBookmarks(documentId)
         }
+    }
+
+    private fun saveBlocks(documentId: String, blocks: List<DocumentBlock>) {
+        val arr = JSONArray()
+        for (b in blocks) {
+            val obj = JSONObject().apply {
+                put("id", b.id)
+                put("documentId", b.documentId)
+                put("orderIndex", b.orderIndex)
+                put("type", b.type.name)
+                put("headingLevel", b.headingLevel)
+                put("displayText", b.displayText)
+                put("speakableText", b.speakableText)
+                put("imagePath", b.imagePath ?: JSONObject.NULL)
+                put("captionText", b.captionText ?: JSONObject.NULL)
+                put("confidence", b.confidence.toDouble())
+                put("includeInSpeech", b.includeInSpeech)
+                put("pageIndex", b.anchor.pageIndex)
+                put("resourceHref", b.anchor.resourceHref ?: JSONObject.NULL)
+                val rectArr = JSONArray()
+                for (r in b.anchor.rects) {
+                    rectArr.put(JSONObject().apply {
+                        put("l", r.left.toDouble())
+                        put("t", r.top.toDouble())
+                        put("r", r.right.toDouble())
+                        put("b", r.bottom.toDouble())
+                    })
+                }
+                put("rects", rectArr)
+            }
+            arr.put(obj)
+        }
+        File(blocksDir, "$documentId.json").writeText(arr.toString(), Charsets.UTF_8)
+    }
+
+    private fun parseBlocksJson(jsonStr: String): List<DocumentBlock> {
+        val arr = JSONArray(jsonStr)
+        val list = ArrayList<DocumentBlock>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val rectArr = o.optJSONArray("rects")
+            val rects = mutableListOf<NormalizedRect>()
+            if (rectArr != null) {
+                for (j in 0 until rectArr.length()) {
+                    val ro = rectArr.getJSONObject(j)
+                    rects.add(
+                        NormalizedRect(
+                            left = ro.optDouble("l", 0.0).toFloat(),
+                            top = ro.optDouble("t", 0.0).toFloat(),
+                            right = ro.optDouble("r", 0.0).toFloat(),
+                            bottom = ro.optDouble("b", 0.0).toFloat()
+                        )
+                    )
+                }
+            }
+            val blockType = try {
+                BlockType.valueOf(o.getString("type"))
+            } catch (_: Exception) {
+                BlockType.PARAGRAPH
+            }
+            list.add(
+                DocumentBlock(
+                    id = o.getString("id"),
+                    documentId = o.getString("documentId"),
+                    orderIndex = o.getInt("orderIndex"),
+                    type = blockType,
+                    headingLevel = o.optInt("headingLevel", 0),
+                    displayText = o.getString("displayText"),
+                    speakableText = o.getString("speakableText"),
+                    anchor = SourceAnchor(
+                        pageIndex = o.optInt("pageIndex", 0),
+                        rects = rects,
+                        resourceHref = o.optString("resourceHref").takeIf { it.isNotBlank() && it != "null" }
+                    ),
+                    imagePath = o.optString("imagePath").takeIf { it.isNotBlank() && it != "null" },
+                    captionText = o.optString("captionText").takeIf { it.isNotBlank() && it != "null" },
+                    confidence = o.optDouble("confidence", 1.0).toFloat(),
+                    includeInSpeech = o.optBoolean("includeInSpeech", true)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun sha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(32 * 1024)
+            var r: Int
+            while (input.read(buf).also { r = it } != -1) {
+                md.update(buf, 0, r)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun queryDisplayName(uri: Uri): String? {

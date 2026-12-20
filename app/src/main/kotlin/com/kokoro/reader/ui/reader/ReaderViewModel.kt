@@ -8,6 +8,7 @@ import com.kokoro.reader.audio.AudioPlaybackState
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.NarrationCoordinator
 import com.kokoro.reader.data.model.Bookmark
+import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.TextSegment
@@ -26,6 +27,7 @@ import kotlinx.coroutines.launch
 
 data class ReaderUiState(
     val document: DocumentItem? = null,
+    val blocks: List<DocumentBlock> = emptyList(),
     val segments: List<TextSegment> = emptyList(),
     val activeSegmentIndex: Int = 0,
     val activeWordIndex: Int = 0,
@@ -62,7 +64,6 @@ class ReaderViewModel(
     val bufferedDurationSec: StateFlow<Float> = narrationCoordinator.bufferedDurationSec
 
     init {
-        // Observe segment changes from NarrationCoordinator
         narrationCoordinator.onSegmentChanged = { newIndex ->
             _uiState.value = _uiState.value.copy(
                 activeSegmentIndex = newIndex,
@@ -70,13 +71,19 @@ class ReaderViewModel(
             )
         }
 
-        // Observe player position for synchronized word-level highlighting without clock drift
+        // Synchronize word-level highlighting from hardware AudioTrack playback clock
         viewModelScope.launch {
             currentPositionMs.collect { posMs ->
                 val state = _uiState.value
                 val segment = state.segments.getOrNull(state.activeSegmentIndex)
                 if (segment != null && segment.wordTokens.isNotEmpty()) {
-                    val timings = TimingExtractor.computeWordTimings(segment.wordTokens, segment.wordTokens.size * 350L)
+                    val pState = playbackState.value
+                    val measuredDur = if (pState is AudioPlaybackState.Playing && pState.totalDurationMs > 0L) {
+                        pState.totalDurationMs
+                    } else {
+                        segment.wordTokens.size * 350L
+                    }
+                    val timings = TimingExtractor.computeWordTimings(segment.wordTokens, measuredDur)
                     val wordIdx = TimingExtractor.findActiveWordIndex(timings, posMs)
                     if (wordIdx != state.activeWordIndex) {
                         _uiState.value = state.copy(activeWordIndex = wordIdx)
@@ -94,16 +101,24 @@ class ReaderViewModel(
                 return@launch
             }
 
+            val blocks = documentRepository.loadDocumentBlocks(documentId)
             val segments = documentRepository.loadDocumentSegments(documentId)
-            val voice = KokoroVoice.findById(doc.lastVoiceId)
-            val initialIndex = doc.currentSegmentIndex.coerceIn(0, maxOf(0, segments.size - 1))
+            val isAlreadyActive = narrationCoordinator.isDocumentActive(documentId)
+            val voice = if (isAlreadyActive) narrationCoordinator.currentVoice else KokoroVoice.findById(doc.lastVoiceId)
+            val speed = if (isAlreadyActive) narrationCoordinator.currentSpeed else doc.lastPlaybackSpeed
+            val initialIndex = if (isAlreadyActive) {
+                narrationCoordinator.activeSegmentIndex.coerceIn(0, maxOf(0, segments.size - 1))
+            } else {
+                doc.currentSegmentIndex.coerceIn(0, maxOf(0, segments.size - 1))
+            }
 
             _uiState.value = _uiState.value.copy(
                 document = doc,
+                blocks = blocks,
                 segments = segments,
                 activeSegmentIndex = initialIndex,
                 currentVoice = voice,
-                currentSpeed = doc.lastPlaybackSpeed
+                currentSpeed = speed
             )
 
             narrationCoordinator.prepareDocument(
@@ -112,10 +127,9 @@ class ReaderViewModel(
                 documentSegments = segments,
                 startIndex = initialIndex,
                 voice = voice,
-                speed = doc.lastPlaybackSpeed
+                speed = speed
             )
 
-            // Collect bookmarks
             documentRepository.getBookmarksForDocumentFlow(documentId).collect { marks ->
                 _uiState.value = _uiState.value.copy(bookmarks = marks)
             }
@@ -135,24 +149,39 @@ class ReaderViewModel(
         narrationCoordinator.seekToSegment(index)
     }
 
+    fun seekToFraction(fraction: Float) {
+        val segs = _uiState.value.segments
+        if (segs.isEmpty()) return
+        val target = (fraction.coerceIn(0f, 1f) * segs.lastIndex).toInt().coerceIn(0, segs.lastIndex)
+        seekToSegment(target)
+    }
+
     fun seekRelativeMs(offsetMs: Long) {
+        _uiState.value = _uiState.value.copy(isAutoScrollSuspended = false)
         narrationCoordinator.seekRelativeMs(offsetMs)
     }
 
+    fun playFromWord(segmentIndex: Int, wordIndex: Int) {
+        _uiState.value = _uiState.value.copy(
+            activeSegmentIndex = segmentIndex,
+            activeWordIndex = wordIndex.coerceAtLeast(0),
+            isAutoScrollSuspended = false
+        )
+        narrationCoordinator.playFromWord(segmentIndex, wordIndex)
+    }
+
+    fun forceStartNow() = narrationCoordinator.forceStartNow()
+
+    fun cancelPrefill() = narrationCoordinator.cancelPrefill()
+
     fun skipNext() {
+        _uiState.value = _uiState.value.copy(isAutoScrollSuspended = false)
         narrationCoordinator.skipNextSegment()
     }
 
     fun skipPrevious() {
+        _uiState.value = _uiState.value.copy(isAutoScrollSuspended = false)
         narrationCoordinator.skipPreviousSegment()
-    }
-
-    fun skipNextParagraph() {
-        narrationCoordinator.skipNextParagraph()
-    }
-
-    fun skipPreviousParagraph() {
-        narrationCoordinator.skipPreviousParagraph()
     }
 
     fun setSpeed(speed: Float) {
@@ -160,22 +189,76 @@ class ReaderViewModel(
         narrationCoordinator.setSpeed(speed)
     }
 
+    fun toggleViewMode() {
+        viewModelScope.launch {
+            val next = if (settings.value.readerViewMode == "ORIGINAL") "CLEAN" else "ORIGINAL"
+            preferences.updateReaderViewMode(next)
+        }
+    }
+
     fun setVoice(voice: KokoroVoice) {
+        val pitch = settings.value.pitchForVoice(voice.id)
         _uiState.value = _uiState.value.copy(currentVoice = voice)
-        narrationCoordinator.setVoice(voice)
+        narrationCoordinator.setVoice(voice, pitch)
+        viewModelScope.launch {
+            preferences.updateDefaultVoice(voice.id)
+            preferences.recordRecentVoice(voice.id)
+        }
+    }
+
+    fun setVoicePitch(voiceId: String, semitones: Float) {
+        val snapped = ((semitones.coerceIn(-3f, 2f) * 2f).toInt() / 2f)
+        if (voiceId == _uiState.value.currentVoice.id) {
+            narrationCoordinator.setPitchSemitones(snapped)
+        }
+        playerEngine.setPitchSemitones(snapped)
+        viewModelScope.launch {
+            preferences.updateVoicePitch(voiceId, snapped)
+        }
+    }
+
+    fun toggleFavouriteVoice(voiceId: String) {
+        viewModelScope.launch {
+            preferences.toggleFavouriteVoice(voiceId)
+        }
+    }
+
+    private var previewJob: kotlinx.coroutines.Job? = null
+    private var pausedDocForPreview = false
+
+    fun stopVoicePreview() {
+        previewJob?.cancel()
+        previewJob = null
+        playerEngine.stop()
+        _uiState.value = _uiState.value.copy(previewingVoiceId = null)
+        if (pausedDocForPreview) {
+            pausedDocForPreview = false
+            narrationCoordinator.resume()
+        }
     }
 
     fun previewVoice(voice: KokoroVoice) {
-        if (_uiState.value.previewingVoiceId != null) return
-        viewModelScope.launch(Dispatchers.Default) {
+        if (_uiState.value.previewingVoiceId == voice.id) {
+            stopVoicePreview()
+            return
+        }
+        previewJob?.cancel()
+        playerEngine.stop()
+
+        previewJob = viewModelScope.launch(Dispatchers.Default) {
             singleFlight.executeGuarded("preview_voice_${voice.id}") {
                 try {
                     _uiState.value = _uiState.value.copy(previewingVoiceId = voice.id)
+                    if (narrationCoordinator.playbackState.value is AudioPlaybackState.Playing) {
+                        pausedDocForPreview = true
+                        narrationCoordinator.pause()
+                    }
 
-                    // 1. Check persistent preview cache
+                    val voicePitch = settings.value.pitchForVoice(voice.id)
+                    playerEngine.setPitchSemitones(voicePitch)
+
                     val cachedPcm = app.cacheManager.getCachedVoicePreview(voice.id)
                     if (cachedPcm != null) {
-                        Log.i("KokoroTTS", "Playing cached preview for voice ${voice.name} (${cachedPcm.size} bytes)...")
                         playerEngine.playPcmChunk(
                             pcm16Bytes = cachedPcm,
                             segmentIndex = -1,
@@ -186,13 +269,12 @@ class ReaderViewModel(
 
                     if (!app.ensureTtsInitialized()) {
                         _uiState.value = _uiState.value.copy(
-                            errorMessage = "Kokoro model not initialized yet. Please download a model."
+                            errorMessage = "Voice engine is initializing. Please try again in a moment."
                         )
                         return@executeGuarded
                     }
 
-                    Log.i("KokoroTTS", "Synthesizing test preview for voice ${voice.name} (${voice.id})...")
-                    val sampleText = "Hello! I am ${voice.name}. This is Kokoro offline neural speech on your device."
+                    val sampleText = KokoroVoice.PREVIEW_SAMPLE_TEXT
                     val genResult = app.ttsEngine.generate(
                         text = sampleText,
                         voice = voice,
@@ -201,18 +283,24 @@ class ReaderViewModel(
                     ).getOrThrow()
 
                     app.cacheManager.putCachedVoicePreview(voice.id, genResult.pcm16Bytes)
-
-                    Log.i("KokoroTTS", "Playing test voice preview (${genResult.durationMs}ms)...")
                     playerEngine.playPcmChunk(
                         pcm16Bytes = genResult.pcm16Bytes,
                         segmentIndex = -1,
                         durationMs = genResult.durationMs
                     )
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    // Cancelled by user or replaced by another preview
                 } catch (e: Exception) {
-                    Log.e("KokoroTTS", "Failed to play voice preview", e)
+                    Log.e("PhononTTS", "Failed to play voice preview", e)
                     _uiState.value = _uiState.value.copy(errorMessage = "Voice preview failed: ${e.message}")
                 } finally {
-                    _uiState.value = _uiState.value.copy(previewingVoiceId = null)
+                    if (_uiState.value.previewingVoiceId == voice.id) {
+                        _uiState.value = _uiState.value.copy(previewingVoiceId = null)
+                    }
+                    if (pausedDocForPreview) {
+                        pausedDocForPreview = false
+                        narrationCoordinator.resume()
+                    }
                 }
             }
         }
@@ -236,6 +324,6 @@ class ReaderViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        narrationCoordinator.pause()
+        // NarrationCoordinator is owned by Application / MediaSessionService and keeps playing in background.
     }
 }

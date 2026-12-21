@@ -27,7 +27,9 @@ import com.kokoro.reader.document.ChapterExtractor
 import com.kokoro.reader.document.DocumentSearchEngine
 import com.kokoro.reader.document.SearchMatch
 import com.kokoro.reader.tts.TimingExtractor
+import com.kokoro.reader.ui.components.PreviewPhase
 import com.kokoro.reader.util.SingleFlightExecutor
+import kotlinx.coroutines.flow.first
 import com.kokoro.reader.web.ContinuationDecision
 import com.kokoro.reader.web.ExtractedWebArticle
 import com.kokoro.reader.web.ExtractionQuality
@@ -67,7 +69,9 @@ data class ReaderUiState(
     val isAutoScrollSuspended: Boolean = false,
     val bookmarks: List<Bookmark> = emptyList(),
     val previewingVoiceId: String? = null,
+    val previewPhase: PreviewPhase = PreviewPhase.IDLE,
     val errorMessage: String? = null,
+    val userMessage: String? = null,
     val chapters: List<ChapterEntry> = emptyList(),
     val pageCount: Int = 0,
     val totalSegments: Int = 0,
@@ -216,8 +220,15 @@ class ReaderViewModel(
                 return@launch
             }
 
+            val prefsSnapshot = preferences.settingsFlow.first()
             val isAlreadyActive = narrationCoordinator.isDocumentActive(documentId)
-            val voice = if (isAlreadyActive) narrationCoordinator.currentVoice else KokoroVoice.findById(doc.lastVoiceId)
+            val resolvedVoiceId = ReaderPreferences.resolveInitialVoiceId(
+                documentId = documentId,
+                docLastVoiceId = doc.lastVoiceId,
+                globalDefaultVoiceId = prefsSnapshot.defaultVoiceId,
+                explicitDocIds = prefsSnapshot.explicitVoiceDocumentIds
+            )
+            val voice = if (isAlreadyActive) narrationCoordinator.currentVoice else KokoroVoice.findById(resolvedVoiceId)
             val speed = if (isAlreadyActive) narrationCoordinator.currentSpeed else doc.lastPlaybackSpeed
             val anchorGuess = (if (isAlreadyActive) narrationCoordinator.activeSegmentIndex else doc.currentSegmentIndex).coerceAtLeast(0)
 
@@ -611,13 +622,33 @@ class ReaderViewModel(
         }
     }
 
+    fun retryLoadDocument() {
+        val docId = _uiState.value.document?.id ?: pinnedDocumentId ?: return
+        loadDocument(docId)
+    }
+
+    fun consumeUserMessage() {
+        _uiState.value = _uiState.value.copy(userMessage = null)
+    }
+
     fun setVoice(voice: KokoroVoice) {
         val pitch = settings.value.pitchForVoice(voice.id)
+        val docId = _uiState.value.document?.id
         _uiState.value = _uiState.value.copy(currentVoice = voice)
         narrationCoordinator.setVoice(voice, pitch)
         viewModelScope.launch {
-            preferences.updateDefaultVoice(voice.id)
+            if (docId != null) {
+                documentRepository.updateDocumentVoice(docId, voice.id)
+                preferences.markDocumentVoiceExplicit(docId)
+            }
             preferences.recordRecentVoice(voice.id)
+        }
+    }
+
+    fun setDefaultVoice(voice: KokoroVoice) {
+        viewModelScope.launch {
+            preferences.updateDefaultVoice(voice.id)
+            _uiState.value = _uiState.value.copy(userMessage = "Default voice updated.")
         }
     }
 
@@ -641,15 +672,18 @@ class ReaderViewModel(
     private var previewJob: Job? = null
 
     fun stopVoicePreview() {
+        val wasActive = _uiState.value.previewingVoiceId != null || _uiState.value.previewPhase != PreviewPhase.IDLE
         previewJob?.cancel()
         previewJob = null
-        playerEngine.stop()
-        _uiState.value = _uiState.value.copy(previewingVoiceId = null)
-        narrationCoordinator.endPreview()
+        if (wasActive) {
+            playerEngine.stop()
+            _uiState.value = _uiState.value.copy(previewingVoiceId = null, previewPhase = PreviewPhase.IDLE)
+            narrationCoordinator.endPreview()
+        }
     }
 
     fun previewVoice(voice: KokoroVoice) {
-        if (_uiState.value.previewingVoiceId == voice.id) {
+        if (_uiState.value.previewingVoiceId == voice.id && _uiState.value.previewPhase != PreviewPhase.IDLE) {
             stopVoicePreview()
             return
         }
@@ -659,7 +693,10 @@ class ReaderViewModel(
         previewJob = viewModelScope.launch(Dispatchers.Default) {
             singleFlight.executeGuarded("preview_voice_${voice.id}") {
                 try {
-                    _uiState.value = _uiState.value.copy(previewingVoiceId = voice.id)
+                    _uiState.value = _uiState.value.copy(
+                        previewingVoiceId = voice.id,
+                        previewPhase = PreviewPhase.LOADING
+                    )
                     narrationCoordinator.beginPreview()
 
                     val voicePitch = settings.value.pitchForVoice(voice.id)
@@ -667,6 +704,7 @@ class ReaderViewModel(
 
                     val cachedPcm = app.cacheManager.getCachedVoicePreview(voice.id)
                     if (cachedPcm != null) {
+                        _uiState.value = _uiState.value.copy(previewPhase = PreviewPhase.PLAYING)
                         playerEngine.playPcmChunk(
                             pcm16Bytes = cachedPcm,
                             segmentIndex = -1,
@@ -691,6 +729,7 @@ class ReaderViewModel(
                     ).getOrThrow()
 
                     app.cacheManager.putCachedVoicePreview(voice.id, genResult.pcm16Bytes)
+                    _uiState.value = _uiState.value.copy(previewPhase = PreviewPhase.PLAYING)
                     playerEngine.playPcmChunk(
                         pcm16Bytes = genResult.pcm16Bytes,
                         segmentIndex = -1,
@@ -703,7 +742,10 @@ class ReaderViewModel(
                     _uiState.value = _uiState.value.copy(errorMessage = "Voice preview failed: ${e.message}")
                 } finally {
                     if (_uiState.value.previewingVoiceId == voice.id) {
-                        _uiState.value = _uiState.value.copy(previewingVoiceId = null)
+                        _uiState.value = _uiState.value.copy(
+                            previewingVoiceId = null,
+                            previewPhase = PreviewPhase.IDLE
+                        )
                     }
                     narrationCoordinator.endPreview()
                 }

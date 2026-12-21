@@ -42,7 +42,8 @@ data class ReaderSettings(
     val keepScreenOnReading: Boolean = false,
     val keepScreenOnPocketMode: Boolean = true,
     val dimPocketMode: Boolean = true,
-    val skipCitationsAndRefs: Boolean = false
+    val skipCitationsAndRefs: Boolean = false,
+    val explicitVoiceDocumentIds: Set<String> = emptySet()
 ) {
     fun pitchForVoice(voiceId: String): Float =
         voicePitchSemitones[voiceId] ?: 0f
@@ -75,6 +76,7 @@ class ReaderPreferences(private val context: Context) {
         val KEEP_SCREEN_ON_POCKET = booleanPreferencesKey("keep_screen_on_pocket")
         val DIM_POCKET_MODE = booleanPreferencesKey("dim_pocket_mode")
         val SKIP_CITATIONS_REFS = booleanPreferencesKey("skip_citations_and_refs")
+        val EXPLICIT_VOICE_DOCS = stringSetPreferencesKey("explicit_voice_doc_ids")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
@@ -103,7 +105,8 @@ class ReaderPreferences(private val context: Context) {
             keepScreenOnReading = prefs[Keys.KEEP_SCREEN_ON_READING] ?: false,
             keepScreenOnPocketMode = prefs[Keys.KEEP_SCREEN_ON_POCKET] ?: true,
             dimPocketMode = prefs[Keys.DIM_POCKET_MODE] ?: true,
-            skipCitationsAndRefs = prefs[Keys.SKIP_CITATIONS_REFS] ?: false
+            skipCitationsAndRefs = prefs[Keys.SKIP_CITATIONS_REFS] ?: false,
+            explicitVoiceDocumentIds = prefs[Keys.EXPLICIT_VOICE_DOCS] ?: emptySet()
         )
     }
 
@@ -125,6 +128,23 @@ class ReaderPreferences(private val context: Context) {
         fun semitonesToPitchRatio(semitones: Float): Float {
             val clamped = semitones.coerceIn(-3f, 2f)
             return 2.0.pow(clamped / 12.0).toFloat()
+        }
+
+        /**
+         * Resolves a document's narrator conservatively:
+         * - Explicit per-document selection always wins (even if equal to system default).
+         * - Legacy non-default lastVoiceId is preserved so user choices aren't lost.
+         * - Otherwise inherits the user's chosen global default narrator.
+         */
+        fun resolveInitialVoiceId(
+            documentId: String,
+            docLastVoiceId: String,
+            globalDefaultVoiceId: String,
+            explicitDocIds: Set<String>
+        ): String = when {
+            documentId in explicitDocIds && docLastVoiceId.isNotBlank() -> docLastVoiceId
+            docLastVoiceId.isNotBlank() && docLastVoiceId != KokoroVoice.DEFAULT_VOICE_ID -> docLastVoiceId
+            else -> globalDefaultVoiceId.ifBlank { KokoroVoice.DEFAULT_VOICE_ID }
         }
     }
 
@@ -245,5 +265,22 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun updateSkipCitationsAndRefs(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SKIP_CITATIONS_REFS] = enabled }
+    }
+
+    suspend fun markDocumentVoiceExplicit(documentId: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.EXPLICIT_VOICE_DOCS]?.toMutableSet() ?: mutableSetOf()
+            current.add(documentId)
+            prefs[Keys.EXPLICIT_VOICE_DOCS] = current
+        }
+    }
+
+    suspend fun clearDocumentVoiceExplicit(documentId: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.EXPLICIT_VOICE_DOCS]?.toMutableSet() ?: return@edit
+            if (current.remove(documentId)) {
+                prefs[Keys.EXPLICIT_VOICE_DOCS] = current
+            }
+        }
     }
 }

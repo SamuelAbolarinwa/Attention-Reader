@@ -20,6 +20,7 @@ import com.kokoro.reader.data.model.Bookmark
 import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.DocumentType
+import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.NormalizedRect
 import com.kokoro.reader.data.model.SourceAnchor
 import com.kokoro.reader.data.model.TextSegment
@@ -53,7 +54,8 @@ import java.util.UUID
 
 class DocumentRepository(
     private val context: Context,
-    private val database: AppDatabase
+    private val database: AppDatabase,
+    private val defaultVoiceIdProvider: suspend () -> String = { KokoroVoice.DEFAULT_VOICE_ID }
 ) {
     private val documentsDir = File(context.filesDir, "documents").apply { mkdirs() }
     private val textDir = File(context.filesDir, "text_content").apply { mkdirs() }
@@ -416,7 +418,8 @@ class DocumentRepository(
             lastOpenedAt = System.currentTimeMillis(),
             fileSizeBytes = textFile.length(),
             contentHash = contentHash,
-            wordCount = totalWords
+            wordCount = totalWords,
+            lastVoiceId = defaultVoiceIdProvider()
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
@@ -452,7 +455,8 @@ class DocumentRepository(
                     lastOpenedAt = System.currentTimeMillis(),
                     fileSizeBytes = textFile.length(),
                     contentHash = contentHash,
-                    wordCount = segments.sumOf { it.wordCount }
+                    wordCount = segments.sumOf { it.wordCount },
+                    lastVoiceId = defaultVoiceIdProvider()
                 )
                 database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
                 indexDocumentEagerly(doc, blocks, segments)
@@ -612,7 +616,8 @@ class DocumentRepository(
                 fileSizeBytes = privateFile.length(),
                 author = extractedAuthor,
                 contentHash = fileHash,
-                wordCount = totalWords
+                wordCount = totalWords,
+                lastVoiceId = defaultVoiceIdProvider()
             )
 
             database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
@@ -725,6 +730,11 @@ class DocumentRepository(
         refreshDocuments()
     }
 
+    suspend fun updateDocumentVoice(documentId: String, voiceId: String) = withContext(Dispatchers.IO) {
+        database.documentDao().updateLastVoice(documentId, voiceId)
+        refreshDocuments()
+    }
+
     suspend fun saveExtractedWebArticle(
         article: com.kokoro.reader.web.ExtractedWebArticle
     ): DocumentItem = withContext(Dispatchers.IO) {
@@ -771,7 +781,8 @@ class DocumentRepository(
             websiteName = article.websiteName,
             publicationDate = article.publicationDate,
             coverImagePath = null,
-            isAcademicPaper = article.isAcademicPaper
+            isAcademicPaper = article.isAcademicPaper,
+            lastVoiceId = defaultVoiceIdProvider()
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
@@ -856,7 +867,8 @@ class DocumentRepository(
                 sourceUrl = sourceUrl,
                 canonicalUrl = sourceUrl,
                 websiteName = sourceUrl?.let { runCatching { java.net.URI(it).host?.removePrefix("www.") }.getOrNull() },
-                isAcademicPaper = sourceUrl?.let { com.kokoro.reader.web.WebUrlSafety.resolveArxivInfo(it) != null } ?: false
+                isAcademicPaper = sourceUrl?.let { com.kokoro.reader.web.WebUrlSafety.resolveArxivInfo(it) != null } ?: false,
+                lastVoiceId = defaultVoiceIdProvider()
             )
             database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
             indexDocumentEagerly(doc, res.blocks, segments)

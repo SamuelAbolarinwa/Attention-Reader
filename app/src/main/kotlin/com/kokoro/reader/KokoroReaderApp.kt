@@ -64,7 +64,11 @@ class KokoroReaderApp : Application() {
         database = AppDatabase.getInstance(this)
         preferences = ReaderPreferences(this)
         cacheManager = AudioCacheManager(this, database)
-        documentRepository = DocumentRepository(this, database)
+        documentRepository = DocumentRepository(
+            context = this,
+            database = database,
+            defaultVoiceIdProvider = { preferences.settingsFlow.first().defaultVoiceId }
+        )
         modelManager = KokoroModelManager(this)
         ttsEngine = PhononBackend(this)
         playerEngine = AudioPlayerEngine(this)

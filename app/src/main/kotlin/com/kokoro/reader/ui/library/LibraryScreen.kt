@@ -101,6 +101,7 @@ fun LibraryScreen(
     narrationCoordinator: NarrationCoordinator,
     onOpenDocument: (String) -> Unit,
     onNavigateToPasteText: () -> Unit,
+    onNavigateToVoices: () -> Unit,
     onNavigateToSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -277,14 +278,7 @@ fun LibraryScreen(
                     )
                     NavigationBarItem(
                         selected = false,
-                        onClick = {
-                            val targetDoc = activeDocId.ifBlank { allDocuments.firstOrNull()?.id ?: "" }
-                            if (targetDoc.isNotBlank()) {
-                                onOpenDocument(targetDoc)
-                            } else {
-                                showAddSheet = true
-                            }
-                        },
+                        onClick = onNavigateToVoices,
                         icon = { Icon(Icons.Default.GraphicEq, contentDescription = "Voices") },
                         label = { Text("Voices") },
                         colors = navColors

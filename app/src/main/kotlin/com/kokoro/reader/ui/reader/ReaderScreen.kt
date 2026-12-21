@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -268,6 +270,13 @@ fun ReaderScreen(
         activeListIndex >= firstVis
     }
 
+    LaunchedEffect(uiState.userMessage) {
+        uiState.userMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.consumeUserMessage()
+        }
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         containerColor = MaterialTheme.colorScheme.background,
@@ -365,6 +374,28 @@ fun ReaderScreen(
                         .padding(top = topInsetDp, bottom = bottomInsetDp)
                         .clipToBounds()
                 )
+            } else if (uiState.isLoadingDocument && uiState.segments.isEmpty()) {
+                ReaderLoadingSkeleton(
+                    horizontalPaddingDp = settings.horizontalPaddingDp,
+                    topPaddingDp = if (controlsVisible) 68 else 24,
+                    statusMessage = "Opening document…"
+                )
+            } else if (uiState.errorMessage != null && uiState.segments.isEmpty()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.fillMaxSize().padding(24.dp)
+                ) {
+                    Text(
+                        text = uiState.errorMessage ?: "Could not open document.",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    TextButton(onClick = { viewModel.retryLoadDocument() }) {
+                        Text("Retry")
+                    }
+                }
             } else {
                 val bottomPadDp = with(density) {
                     if (controlsVisible && controlsHeightPx > 0) controlsHeightPx.toDp() + 16.dp
@@ -901,12 +932,18 @@ fun ReaderScreen(
     if (showVoiceSheet) {
         VoiceSelectorSheet(
             selectedVoiceId = uiState.currentVoice.id,
+            defaultVoiceId = settings.defaultVoiceId,
             previewingVoiceId = uiState.previewingVoiceId,
+            previewPhase = uiState.previewPhase,
             favouriteVoiceIds = settings.favouriteVoiceIds,
+            recentVoiceIds = settings.recentVoiceIds,
             currentPitchSemitones = settings.pitchForVoice(uiState.currentVoice.id),
             onVoiceSelected = { voice ->
                 viewModel.setVoice(voice)
                 showVoiceSheet = false
+            },
+            onSetDefaultVoice = { voice ->
+                viewModel.setDefaultVoice(voice)
             },
             onPreviewVoice = { voice ->
                 viewModel.previewVoice(voice)
@@ -923,5 +960,70 @@ fun ReaderScreen(
             },
             sheetState = voiceSheetState
         )
+    }
+}
+
+@Composable
+private fun ReaderLoadingSkeleton(
+    horizontalPaddingDp: Int,
+    topPaddingDp: Int,
+    statusMessage: String
+) {
+    val barColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(
+                start = horizontalPaddingDp.dp,
+                end = horizontalPaddingDp.dp,
+                top = topPaddingDp.dp
+            )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(bottom = 24.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Heading bar
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.68f)
+                .height(22.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(barColor)
+        )
+        Spacer(modifier = Modifier.height(20.dp))
+
+        // Paragraph skeleton groups
+        listOf(
+            listOf(1.0f, 0.96f, 0.92f, 0.64f),
+            listOf(0.98f, 0.94f, 0.88f, 0.52f),
+            listOf(0.95f, 0.99f, 0.78f)
+        ).forEach { widths ->
+            widths.forEach { frac ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(frac)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(barColor)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+        }
     }
 }

@@ -37,6 +37,8 @@ import com.kokoro.reader.ui.settings.SettingsViewModel
 import com.kokoro.reader.ui.textinput.TextInputScreen
 import com.kokoro.reader.ui.textinput.TextInputViewModel
 import com.kokoro.reader.ui.theme.KokoroReaderTheme
+import com.kokoro.reader.ui.voices.VoicesScreen
+import com.kokoro.reader.ui.voices.VoicesViewModel
 
 class MainActivity : ComponentActivity() {
 
@@ -224,7 +226,10 @@ fun KokoroAppNavHost(
 
     if (currentScreen !is Screen.Library) {
         BackHandler {
-            currentScreen = Screen.Library
+            currentScreen = when (val s = currentScreen) {
+                is Screen.Voices -> if (s.returnToSettings) Screen.Settings else Screen.Library
+                else -> Screen.Library
+            }
         }
     }
 
@@ -239,6 +244,7 @@ fun KokoroAppNavHost(
                         currentScreen = Screen.Reader(docId)
                     },
                     onNavigateToPasteText = { currentScreen = Screen.TextInput },
+                    onNavigateToVoices = { currentScreen = Screen.Voices(returnToSettings = false) },
                     onNavigateToSettings = { currentScreen = Screen.Settings }
                 )
             }
@@ -286,7 +292,24 @@ fun KokoroAppNavHost(
             is Screen.Settings -> {
                 SettingsScreen(
                     viewModel = settingsViewModel,
-                    onNavigateBack = { currentScreen = Screen.Library }
+                    onNavigateBack = { currentScreen = Screen.Library },
+                    onNavigateToVoices = { currentScreen = Screen.Voices(returnToSettings = true) }
+                )
+            }
+            is Screen.Voices -> {
+                val voicesViewModel: VoicesViewModel = viewModel(
+                    factory = object : ViewModelProvider.Factory {
+                        @Suppress("UNCHECKED_CAST")
+                        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                            return VoicesViewModel(app) as T
+                        }
+                    }
+                )
+                VoicesScreen(
+                    viewModel = voicesViewModel,
+                    onNavigateBack = {
+                        currentScreen = if (screen.returnToSettings) Screen.Settings else Screen.Library
+                    }
                 )
             }
             is Screen.ModelManagement -> {

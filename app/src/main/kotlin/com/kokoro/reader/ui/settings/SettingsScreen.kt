@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.tts.EngineMetadata
 import com.kokoro.reader.ui.components.resolveFontFamily
 import com.kokoro.reader.ui.theme.getHighlightColor
@@ -68,6 +69,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     viewModel: SettingsViewModel,
     onNavigateBack: () -> Unit,
+    onNavigateToVoices: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -148,6 +150,11 @@ fun SettingsScreen(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
             SectionHeader("Playback & Reading")
+            SettingsNavRow(
+                title = "Default narrator",
+                value = KokoroVoice.findById(settings.defaultVoiceId).name,
+                onClick = onNavigateToVoices
+            )
             SettingsSwitchRow(
                 title = "Automatic scrolling",
                 checked = settings.autoScrollEnabled,

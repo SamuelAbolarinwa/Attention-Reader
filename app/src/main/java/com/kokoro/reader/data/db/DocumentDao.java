@@ -26,6 +26,9 @@ public interface DocumentDao {
     @Query("UPDATE documents SET coverImagePath = :coverPath WHERE id = :id")
     void updateCoverImagePath(String id, String coverPath);
 
+    @Query("UPDATE documents SET lastVoiceId = :voiceId WHERE id = :id")
+    void updateLastVoice(String id, String voiceId);
+
     @Query("SELECT * FROM documents WHERE title LIKE '%' || :query || '%' ORDER BY lastOpenedAt DESC")
     List<DocumentEntity> searchDocuments(String query);
 

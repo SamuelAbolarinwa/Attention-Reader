@@ -64,6 +64,8 @@ fun HighlightedSegment(
     onSurfaceTap: () -> Unit,
     onWordLongPress: (wordIndex: Int) -> Unit,
     onActiveLineBounds: ((topPx: Float, bottomPx: Float) -> Unit)? = null,
+    searchQuery: String = "",
+    isActiveSearchMatch: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val mode = highlightMode.uppercase()
@@ -78,29 +80,34 @@ fun HighlightedSegment(
     val haptics = LocalHapticFeedback.current
     var textLayoutResult by remember(segment.id) { mutableStateOf<TextLayoutResult?>(null) }
 
-    val annotatedString = remember(segment.id, isActive, activeWordIndex, showWordHighlight, wordHighlightColor, onBgColor) {
+    val annotatedString = remember(segment.id, isActive, activeWordIndex, showWordHighlight, wordHighlightColor, onBgColor, searchQuery, isActiveSearchMatch) {
         buildAnnotatedString {
+            append(segment.text)
             if (showWordHighlight && segment.wordTokens.isNotEmpty() && activeWordIndex in segment.wordTokens.indices) {
                 val activeToken = segment.wordTokens[activeWordIndex]
                 val relStart = (activeToken.startChar - segment.startCharOffset).coerceIn(0, segment.text.length)
                 val relEnd = (activeToken.endChar - segment.startCharOffset).coerceIn(relStart, segment.text.length)
-
                 if (relEnd > relStart && relStart < segment.text.length) {
-                    append(segment.text.substring(0, relStart))
-                    withStyle(
-                        style = SpanStyle(
-                            background = wordHighlightColor,
-                            color = onBgColor
-                        )
-                    ) {
-                        append(segment.text.substring(relStart, relEnd))
-                    }
-                    append(segment.text.substring(relEnd))
-                } else {
-                    append(segment.text)
+                    addStyle(
+                        style = SpanStyle(background = wordHighlightColor, color = onBgColor),
+                        start = relStart,
+                        end = relEnd
+                    )
                 }
-            } else {
-                append(segment.text)
+            }
+            if (searchQuery.trim().length >= 2) {
+                val q = searchQuery.trim()
+                val lowerText = segment.text.lowercase()
+                val qLower = q.lowercase()
+                val matchBg = if (isActiveSearchMatch) Color(0xFFFFD54F).copy(alpha = 0.55f) else Color(0xFFFFD54F).copy(alpha = 0.25f)
+                var pos = 0
+                while (pos < lowerText.length) {
+                    val found = lowerText.indexOf(qLower, pos)
+                    if (found < 0) break
+                    val end = (found + qLower.length).coerceAtMost(segment.text.length)
+                    addStyle(SpanStyle(background = matchBg), start = found, end = end)
+                    pos = end.coerceAtLeast(found + 1)
+                }
             }
         }
     }

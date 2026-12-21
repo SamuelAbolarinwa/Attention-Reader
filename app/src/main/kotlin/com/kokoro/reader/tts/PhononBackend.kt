@@ -65,7 +65,7 @@ class PhononBackend(private val context: Context) : KokoroEngine {
                 Log.w(TAG, "Failed to set RAYON_NUM_THREADS=$threads: ${e.message}")
             }
 
-            Log.i(TAG, "Initializing Phonon 31M ($precisionLabel) from ${modelDir.absolutePath} with RAYON_NUM_THREADS=$threads...")
+            Log.i(TAG, "Initializing Phonon 13.3M ($precisionLabel) from ${modelDir.absolutePath} with RAYON_NUM_THREADS=$threads...")
             val instance = PhononTTS(modelDir.absolutePath, "en")
             lazilyLoadedVoices.clear()
             lazilyLoadedVoices.addAll(instance.voices)
@@ -83,10 +83,10 @@ class PhononBackend(private val context: Context) : KokoroEngine {
             loadedPrecision = precisionLabel
 
             val loadTimeMs = SystemClock.elapsedRealtime() - startMs
-            Log.i(TAG, "Phonon 31M ($precisionLabel) initialized in ${loadTimeMs}ms (sampleRate=${instance.sampleRate})")
+            Log.i(TAG, "Phonon 13.3M ($precisionLabel) initialized in ${loadTimeMs}ms (sampleRate=${instance.sampleRate})")
 
             TtsDiagnosticsTracker.recordModelLoad(
-                modelName = "Phonon-31M-EN ($precisionLabel)",
+                modelName = "Phonon-13.3M-EN ($precisionLabel)",
                 precision = precisionLabel,
                 loadTimeMs = loadTimeMs,
                 threads = threads

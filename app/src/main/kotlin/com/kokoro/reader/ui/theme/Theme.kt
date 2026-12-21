@@ -15,7 +15,7 @@ import androidx.core.view.WindowCompat
 private val AttentionDarkColorScheme = darkColorScheme(
     primary = MintAccent,
     onPrimary = InkBackground,
-    primaryContainer = Color(0xFF1E332A),
+    primaryContainer = InkSurfaceVariant,
     onPrimaryContainer = WarmPaperText,
     secondary = WarmPaperMuted,
     onSecondary = InkBackground,
@@ -25,13 +25,13 @@ private val AttentionDarkColorScheme = darkColorScheme(
     onSurface = WarmPaperText,
     surfaceVariant = InkSurfaceVariant,
     onSurfaceVariant = WarmPaperMuted,
-    outline = Color(0xFF31363B)
+    outline = InkBorder
 )
 
 private val AttentionLightColorScheme = lightColorScheme(
     primary = MintDarkAccent,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD6ECE1),
+    primaryContainer = LightPaperSurfaceVariant,
     onPrimaryContainer = InkText,
     secondary = InkMuted,
     onSecondary = Color.White,
@@ -41,7 +41,7 @@ private val AttentionLightColorScheme = lightColorScheme(
     onSurface = InkText,
     surfaceVariant = LightPaperSurfaceVariant,
     onSurfaceVariant = InkMuted,
-    outline = Color(0xFFCFD3CC)
+    outline = LightBorder
 )
 
 private val SepiaColorScheme = lightColorScheme(

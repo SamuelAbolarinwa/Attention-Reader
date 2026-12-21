@@ -5,6 +5,7 @@ import com.kokoro.reader.data.model.NormalizedRect
 enum class PageRouteDecision {
     ACCEPT_NATIVE,
     GEOMETRIC_XY_CUT,
+    PP_DOCLAYOUT_S,
     TARGETED_OCR,
     FULL_PAGE_OCR
 }
@@ -51,11 +52,16 @@ object DocumentRouter {
             )
         }
 
-        if (metrics.columnGapScore >= 0.35f || metrics.overlappingLineCount > 2) {
+        if (metrics.columnGapScore >= 0.35f || metrics.overlappingLineCount > 2 || metrics.hasEmbeddedImages) {
+            val decision = if (metrics.hasEmbeddedImages || metrics.overlappingLineCount > 2) {
+                PageRouteDecision.PP_DOCLAYOUT_S
+            } else {
+                PageRouteDecision.GEOMETRIC_XY_CUT
+            }
             return PageRoutingResult(
-                decision = PageRouteDecision.GEOMETRIC_XY_CUT,
+                decision = decision,
                 confidence = 0.82f,
-                reason = "multi_column_or_complex_p${metrics.pageIndex}"
+                reason = "complex_or_multicolumn_p${metrics.pageIndex}"
             )
         }
 

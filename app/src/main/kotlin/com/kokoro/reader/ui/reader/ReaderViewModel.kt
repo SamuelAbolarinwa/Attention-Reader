@@ -7,6 +7,7 @@ import com.kokoro.reader.KokoroReaderApp
 import com.kokoro.reader.audio.AudioPlaybackState
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.NarrationCoordinator
+import com.kokoro.reader.audio.PreparationWorker
 import com.kokoro.reader.data.model.Bookmark
 import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.DocumentItem
@@ -15,9 +16,15 @@ import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.preferences.ReaderSettings
 import com.kokoro.reader.data.repository.DocumentRepository
+import com.kokoro.reader.document.ChapterEntry
+import com.kokoro.reader.document.ChapterExtractor
+import com.kokoro.reader.document.DocumentSearchEngine
+import com.kokoro.reader.document.SearchMatch
 import com.kokoro.reader.tts.TimingExtractor
 import com.kokoro.reader.util.SingleFlightExecutor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,7 +43,14 @@ data class ReaderUiState(
     val isAutoScrollSuspended: Boolean = false,
     val bookmarks: List<Bookmark> = emptyList(),
     val previewingVoiceId: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val chapters: List<ChapterEntry> = emptyList(),
+    val pageCount: Int = 0,
+    val searchQuery: String = "",
+    val searchMatches: List<SearchMatch> = emptyList(),
+    val activeMatchIdx: Int = -1,
+    val prepStatus: String? = null,
+    val prepProgress: Int = 0
 )
 
 class ReaderViewModel(
@@ -103,6 +117,8 @@ class ReaderViewModel(
 
             val blocks = documentRepository.loadDocumentBlocks(documentId)
             val segments = documentRepository.loadDocumentSegments(documentId)
+            val chapters = ChapterExtractor.extractChapters(blocks, segments)
+            val pageCount = ((blocks.mapNotNull { it.anchor.pageIndex }.maxOrNull() ?: -1) + 1).coerceAtLeast(0)
             val isAlreadyActive = narrationCoordinator.isDocumentActive(documentId)
             val voice = if (isAlreadyActive) narrationCoordinator.currentVoice else KokoroVoice.findById(doc.lastVoiceId)
             val speed = if (isAlreadyActive) narrationCoordinator.currentSpeed else doc.lastPlaybackSpeed
@@ -116,10 +132,25 @@ class ReaderViewModel(
                 document = doc,
                 blocks = blocks,
                 segments = segments,
+                chapters = chapters,
+                pageCount = pageCount,
                 activeSegmentIndex = initialIndex,
                 currentVoice = voice,
                 currentSpeed = speed
             )
+
+            viewModelScope.launch {
+                PreparationWorker.observeWork(app, documentId).collect { infos ->
+                    val info = infos.firstOrNull()
+                    if (info != null && !info.state.isFinished) {
+                        val status = info.progress.getString(PreparationWorker.KEY_STATUS) ?: "Preparing…"
+                        val pct = info.progress.getInt(PreparationWorker.KEY_PROGRESS_PCT, 0)
+                        _uiState.value = _uiState.value.copy(prepStatus = status, prepProgress = pct)
+                    } else if (_uiState.value.prepStatus != null) {
+                        _uiState.value = _uiState.value.copy(prepStatus = null, prepProgress = 0)
+                    }
+                }
+            }
 
             narrationCoordinator.prepareDocument(
                 documentId = documentId,
@@ -320,6 +351,78 @@ class ReaderViewModel(
                 previewText = currentSeg.previewText
             )
         }
+    }
+
+    private var searchJob: Job? = null
+
+    fun updateSearchQuery(query: String) {
+        _uiState.value = _uiState.value.copy(searchQuery = query)
+        searchJob?.cancel()
+        if (query.trim().length < 2) {
+            _uiState.value = _uiState.value.copy(searchMatches = emptyList(), activeMatchIdx = -1)
+            return
+        }
+        val segs = _uiState.value.segments
+        searchJob = viewModelScope.launch(Dispatchers.Default) {
+            delay(180)
+            val matches = DocumentSearchEngine.search(segs, query)
+            _uiState.value = _uiState.value.copy(
+                searchMatches = matches,
+                activeMatchIdx = if (matches.isNotEmpty()) 0 else -1,
+                isAutoScrollSuspended = if (matches.isNotEmpty()) true else _uiState.value.isAutoScrollSuspended
+            )
+        }
+    }
+
+    fun nextSearchMatch() {
+        val matches = _uiState.value.searchMatches
+        if (matches.isEmpty()) return
+        val next = (_uiState.value.activeMatchIdx + 1) % matches.size
+        _uiState.value = _uiState.value.copy(activeMatchIdx = next, isAutoScrollSuspended = true)
+    }
+
+    fun prevSearchMatch() {
+        val matches = _uiState.value.searchMatches
+        if (matches.isEmpty()) return
+        val prev = if (_uiState.value.activeMatchIdx <= 0) matches.lastIndex else _uiState.value.activeMatchIdx - 1
+        _uiState.value = _uiState.value.copy(activeMatchIdx = prev, isAutoScrollSuspended = true)
+    }
+
+    fun closeSearch() {
+        searchJob?.cancel()
+        _uiState.value = _uiState.value.copy(searchQuery = "", searchMatches = emptyList(), activeMatchIdx = -1)
+    }
+
+    fun readFromSearchMatch(match: SearchMatch) {
+        closeSearch()
+        seekToSegment(match.segmentIndex)
+        if (playbackState.value !is AudioPlaybackState.Playing) {
+            narrationCoordinator.play(match.segmentIndex)
+        }
+    }
+
+    fun goToPage(pageOneBased: Int): Boolean {
+        val pageIdx = pageOneBased - 1
+        val segIdx = ChapterExtractor.firstSegmentForPage(_uiState.value.segments, pageIdx) ?: return false
+        seekToSegment(segIdx)
+        return true
+    }
+
+    fun prepareNarration(minutes: Int) {
+        val doc = _uiState.value.document ?: return
+        PreparationWorker.enqueueNarrationPrep(
+            context = app,
+            documentId = doc.id,
+            voiceId = _uiState.value.currentVoice.id,
+            startSegment = _uiState.value.activeSegmentIndex,
+            minutes = minutes
+        )
+    }
+
+    fun cancelPreparation() {
+        val doc = _uiState.value.document ?: return
+        PreparationWorker.cancel(app, doc.id)
+        _uiState.value = _uiState.value.copy(prepStatus = null, prepProgress = 0)
     }
 
     override fun onCleared() {

@@ -11,8 +11,8 @@ class VoiceCatalogAndPitchTest {
 
     @Test
     fun bundledManifestHas42ValidEnglishVoicesAndNoOggSamples() {
-        val assetsRoot = File("src/main/assets/phonon_31m_en").let {
-            if (it.exists()) it else File("app/src/main/assets/phonon_31m_en")
+        val assetsRoot = File("src/main/assets/phonon_13m_en").let {
+            if (it.exists()) it else File("app/src/main/assets/phonon_13m_en")
         }
         val manifestFile = File(assetsRoot, "voices_manifest.json")
         assertTrue("voices_manifest.json must exist", manifestFile.exists())

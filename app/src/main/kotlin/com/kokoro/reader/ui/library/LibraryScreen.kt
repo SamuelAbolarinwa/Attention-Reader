@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.CollectionsBookmark
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
@@ -48,12 +49,15 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -218,28 +222,67 @@ fun LibraryScreen(
                 )
             )
         },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { showAddSheet = true },
-                icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text("Add") },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.padding(bottom = if (showMiniPlayer) 74.dp else 0.dp)
-            )
-        },
         bottomBar = {
-            if (showMiniPlayer) {
-                MiniPlayerBar(
-                    title = activeDocTitle.ifBlank { "Active Document" },
-                    voiceName = narrationCoordinator.currentVoice.name,
-                    progress = progressFraction,
-                    playbackState = playbackState,
-                    onOpenReader = { onOpenDocument(activeDocId) },
-                    onRewind15 = { narrationCoordinator.seekRelativeMs(-15000L) },
-                    onPlayPause = { narrationCoordinator.togglePlayPause() },
-                    modifier = Modifier.navigationBarsPadding()
-                )
+            Column(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+                if (showMiniPlayer) {
+                    MiniPlayerBar(
+                        title = activeDocTitle.ifBlank { "Active Document" },
+                        voiceName = narrationCoordinator.currentVoice.name,
+                        progress = progressFraction,
+                        playbackState = playbackState,
+                        onOpenReader = { onOpenDocument(activeDocId) },
+                        onRewind15 = { narrationCoordinator.seekRelativeMs(-15000L) },
+                        onPlayPause = { narrationCoordinator.togglePlayPause() }
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    tonalElevation = 0.dp
+                ) {
+                    val navColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.onBackground,
+                        selectedTextColor = MaterialTheme.colorScheme.onBackground,
+                        indicatorColor = MaterialTheme.colorScheme.surfaceVariant,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    NavigationBarItem(
+                        selected = true,
+                        onClick = {},
+                        icon = { Icon(Icons.Default.MenuBook, contentDescription = "Library") },
+                        label = { Text("Library") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = showAddSheet,
+                        onClick = { showAddSheet = true },
+                        icon = { Icon(Icons.Default.Add, contentDescription = "Import") },
+                        label = { Text("Import") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = false,
+                        onClick = {
+                            val targetDoc = activeDocId.ifBlank { allDocuments.firstOrNull()?.id ?: "" }
+                            if (targetDoc.isNotBlank()) {
+                                onOpenDocument(targetDoc)
+                            } else {
+                                showAddSheet = true
+                            }
+                        },
+                        icon = { Icon(Icons.Default.GraphicEq, contentDescription = "Voices") },
+                        label = { Text("Voices") },
+                        colors = navColors
+                    )
+                    NavigationBarItem(
+                        selected = false,
+                        onClick = onNavigateToSettings,
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings") },
+                        colors = navColors
+                    )
+                }
             }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -271,7 +314,15 @@ fun LibraryScreen(
                 )
             }
 
-            // Saved / Collections / Archive filter pills
+            // Saved / Collections / Archive filter pills (neutral high-contrast fill, no purple)
+            val pillColors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = MaterialTheme.colorScheme.onBackground,
+                selectedLabelColor = MaterialTheme.colorScheme.background,
+                selectedLeadingIconColor = MaterialTheme.colorScheme.background,
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                iconColor = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -281,7 +332,9 @@ fun LibraryScreen(
                 FilterChip(
                     selected = uiState.selectedTab == LibraryTab.SAVED,
                     onClick = { viewModel.selectTab(LibraryTab.SAVED) },
-                    label = { Text("Saved") }
+                    label = { Text("Saved") },
+                    colors = pillColors,
+                    border = null
                 )
                 FilterChip(
                     selected = uiState.selectedTab == LibraryTab.COLLECTIONS,
@@ -289,7 +342,9 @@ fun LibraryScreen(
                     leadingIcon = {
                         Icon(Icons.Default.CollectionsBookmark, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
-                    label = { Text("Collections") }
+                    label = { Text("Collections") },
+                    colors = pillColors,
+                    border = null
                 )
                 FilterChip(
                     selected = uiState.selectedTab == LibraryTab.ARCHIVE,
@@ -297,7 +352,9 @@ fun LibraryScreen(
                     leadingIcon = {
                         Icon(Icons.Default.Archive, contentDescription = null, modifier = Modifier.size(16.dp))
                     },
-                    label = { Text("Archive") }
+                    label = { Text("Archive") },
+                    colors = pillColors,
+                    border = null
                 )
             }
 

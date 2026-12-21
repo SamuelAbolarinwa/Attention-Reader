@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,26 +22,37 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.BookmarkBorder
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Navigation
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,6 +103,10 @@ fun ReaderScreen(
 
     var showVoiceSheet by remember { mutableStateOf(false) }
     var isPocketMode by remember { mutableStateOf(false) }
+    var showSearchBar by remember { mutableStateOf(false) }
+    var showContentsSheet by remember { mutableStateOf(false) }
+    var showGoToPageDialog by remember { mutableStateOf(false) }
+    var showTopOverflow by remember { mutableStateOf(false) }
     val voiceSheetState = rememberModalBottomSheetState()
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -154,6 +170,20 @@ fun ReaderScreen(
                 } finally {
                     isProgrammaticScroll = false
                 }
+            }
+        }
+    }
+
+    // Scroll to active search match when user steps through matches
+    val activeMatch = uiState.searchMatches.getOrNull(uiState.activeMatchIdx)
+    LaunchedEffect(activeMatch?.segmentIndex) {
+        val target = activeMatch?.segmentIndex ?: return@LaunchedEffect
+        if (target in uiState.segments.indices) {
+            isProgrammaticScroll = true
+            try {
+                listState.animateScrollToItem(target, scrollOffset = -180)
+            } finally {
+                isProgrammaticScroll = false
             }
         }
     }
@@ -244,6 +274,7 @@ fun ReaderScreen(
                         val isActive = index == uiState.activeSegmentIndex
                         val isParagraphActive = segment.paragraphIndex == activeParagraphIdx
                         val block = segment.blockId?.let { blocksById[it] }
+                        val isCurrentMatch = activeMatch?.segmentIndex == index
 
                         HighlightedSegment(
                             segment = segment,
@@ -264,7 +295,9 @@ fun ReaderScreen(
                                     activeLineTopPx = topPx
                                     activeLineBottomPx = bottomPx
                                 }
-                            } else null
+                            } else null,
+                            searchQuery = uiState.searchQuery,
+                            isActiveSearchMatch = isCurrentMatch
                         )
 
                         // Render any inline images anchored to this block
@@ -283,100 +316,203 @@ fun ReaderScreen(
                 }
             }
 
-            // 2. Minimal Unobtrusive Top Bar (slides/fades with controlsVisible)
+            // 2. Clean Solid Top Toolbar (prevents document text bleeding underneath)
             AnimatedVisibility(
-                visible = controlsVisible,
+                visible = controlsVisible || showSearchBar,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
                 modifier = Modifier.align(Alignment.TopCenter)
             ) {
                 Surface(
-                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.94f),
+                    color = MaterialTheme.colorScheme.background,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            IconButton(onClick = onNavigateBack) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to library")
-                            }
-                            Text(
-                                text = (uiState.document?.title ?: "Attention Reader").replace('_', ' '),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            val isTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
-                                it.index == uiState.activeSegmentIndex
-                            }
-                            if (uiState.isAutoScrollSuspended && isTargetOffScreen && !isOriginalMode) {
-                                Surface(
-                                    onClick = {
-                                        viewModel.setAutoScrollSuspended(false)
-                                        scrollActiveLineIntoComfortBand(force = true)
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Return",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (showSearchBar) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = {
+                                    showSearchBar = false
+                                    viewModel.closeSearch()
+                                }) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search")
                                 }
-                            }
-                            if (canShowOriginal) {
-                                Surface(
-                                    onClick = { viewModel.toggleViewMode() },
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isOriginalMode) Icons.Default.PictureAsPdf else Icons.Default.Description,
-                                            contentDescription = "Switch Original or Clean view",
-                                            modifier = Modifier.size(16.dp),
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                        Text(
-                                            text = if (isOriginalMode) " Original" else " Clean",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
+                                OutlinedTextField(
+                                    value = uiState.searchQuery,
+                                    onValueChange = { viewModel.updateSearchQuery(it) },
+                                    placeholder = { Text("Search document") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (uiState.searchQuery.isNotEmpty()) {
+                                    Text(
+                                        text = if (uiState.searchMatches.isEmpty()) "0"
+                                        else "${uiState.activeMatchIdx + 1} of ${uiState.searchMatches.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp)
+                                    )
+                                    IconButton(onClick = { viewModel.prevSearchMatch() }) {
+                                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match")
+                                    }
+                                    IconButton(onClick = { viewModel.nextSearchMatch() }) {
+                                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match")
+                                    }
+                                    if (activeMatch != null) {
+                                        TextButton(onClick = {
+                                            viewModel.readFromSearchMatch(activeMatch)
+                                            showSearchBar = false
+                                        }) {
+                                            Text("Read", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                    IconButton(onClick = { viewModel.updateSearchQuery("") }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear search")
                                     }
                                 }
                             }
-
-                            IconButton(onClick = {
-                                viewModel.addBookmark()
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Bookmark saved")
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    IconButton(onClick = onNavigateBack) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to library")
+                                    }
+                                    Text(
+                                        text = (uiState.document?.title ?: "Attention Reader").replace('_', ' '),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
                                 }
-                            }) {
-                                Icon(Icons.Default.BookmarkBorder, contentDescription = "Save bookmark")
-                            }
-                            IconButton(onClick = onNavigateToSettings) {
-                                Icon(Icons.Default.Settings, contentDescription = "Reading appearance settings")
+
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val isTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
+                                        it.index == uiState.activeSegmentIndex
+                                    }
+                                    if (uiState.isAutoScrollSuspended && isTargetOffScreen && !isOriginalMode) {
+                                        Surface(
+                                            onClick = {
+                                                viewModel.setAutoScrollSuspended(false)
+                                                scrollActiveLineIntoComfortBand(force = true)
+                                            },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = "Return",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                            )
+                                        }
+                                    }
+                                    IconButton(onClick = { showSearchBar = true }) {
+                                        Icon(Icons.Default.Search, contentDescription = "Search document")
+                                    }
+                                    if (uiState.chapters.isNotEmpty()) {
+                                        IconButton(onClick = { showContentsSheet = true }) {
+                                            Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Contents")
+                                        }
+                                    }
+                                    IconButton(onClick = {
+                                        viewModel.addBookmark()
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Bookmark saved")
+                                        }
+                                    }) {
+                                        Icon(Icons.Default.BookmarkBorder, contentDescription = "Save bookmark")
+                                    }
+                                    Box {
+                                        IconButton(onClick = { showTopOverflow = true }) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = "Reader options")
+                                        }
+                                        DropdownMenu(
+                                            expanded = showTopOverflow,
+                                            onDismissRequest = { showTopOverflow = false }
+                                        ) {
+                                            if (canShowOriginal) {
+                                                DropdownMenuItem(
+                                                    text = { Text(if (isOriginalMode) "Switch to Clean view" else "Switch to Original PDF") },
+                                                    onClick = {
+                                                        showTopOverflow = false
+                                                        viewModel.toggleViewMode()
+                                                    }
+                                                )
+                                            }
+                                            if (uiState.pageCount > 1) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Go to page (${uiState.pageCount} pages)") },
+                                                    onClick = {
+                                                        showTopOverflow = false
+                                                        showGoToPageDialog = true
+                                                    }
+                                                )
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("Prepare next 15 min offline") },
+                                                onClick = {
+                                                    showTopOverflow = false
+                                                    viewModel.prepareNarration(15)
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Pocket Mode") },
+                                                onClick = {
+                                                    showTopOverflow = false
+                                                    isPocketMode = true
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Reading appearance") },
+                                                onClick = {
+                                                    showTopOverflow = false
+                                                    onNavigateToSettings()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
+
+                        if (uiState.prepStatus != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = uiState.prepStatus ?: "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                TextButton(onClick = { viewModel.cancelPreparation() }) {
+                                    Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { (uiState.prepProgress / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(2.dp)
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                     }
                 }
             }
@@ -433,6 +569,81 @@ fun ReaderScreen(
                 )
             }
         }
+    }
+
+    if (showContentsSheet && uiState.chapters.isNotEmpty()) {
+        ModalBottomSheet(onDismissRequest = { showContentsSheet = false }) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+                Text("Contents", style = MaterialTheme.typography.titleLarge)
+                Spacer(modifier = Modifier.height(8.dp))
+                LazyColumn(modifier = Modifier.height(340.dp)) {
+                    items(uiState.chapters) { chapter ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.seekToSegment(chapter.segmentIndex)
+                                    showContentsSheet = false
+                                }
+                                .padding(vertical = 12.dp, horizontal = ((chapter.level - 1) * 12).dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = chapter.title,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (chapter.segmentIndex <= uiState.activeSegmentIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (chapter.pageIndex != null) {
+                                Text(
+                                    text = "p.${chapter.pageIndex + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showGoToPageDialog && uiState.pageCount > 1) {
+        var pageInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showGoToPageDialog = false },
+            title = { Text("Go to page") },
+            text = {
+                OutlinedTextField(
+                    value = pageInput,
+                    onValueChange = { pageInput = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Page (1–${uiState.pageCount})") },
+                    keyboardOptions = KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val p = pageInput.toIntOrNull()
+                    if (p != null && p in 1..uiState.pageCount) {
+                        viewModel.goToPage(p)
+                        showGoToPageDialog = false
+                    }
+                }) {
+                    Text("Go")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToPageDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showVoiceSheet) {

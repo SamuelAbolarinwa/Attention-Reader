@@ -29,8 +29,19 @@ object PdfExtractor {
         val isEncrypted: Boolean = false
     ) : Exception(message)
 
+    private var appContext: Context? = null
+    private var layoutDetector: PPDocLayoutOnnxDetector? = null
+
     fun init(context: Context) {
+        appContext = context.applicationContext
         PDFBoxResourceLoader.init(context.applicationContext)
+    }
+
+    private fun getLayoutDetector(): PPDocLayoutOnnxDetector? {
+        val ctx = appContext ?: return null
+        return layoutDetector ?: synchronized(this) {
+            layoutDetector ?: PPDocLayoutOnnxDetector(ctx).also { layoutDetector = it }
+        }
     }
 
     data class PdfExtractResult(
@@ -72,6 +83,7 @@ object PdfExtractor {
             }
 
             val allPageLines = mutableMapOf<Int, List<PositionedLine>>()
+            val pageRoutes = mutableMapOf<Int, PageRouteDecision>()
             val scannedPages = mutableListOf<Int>()
 
             for (pageIdx in 0 until pageCount) {
@@ -80,6 +92,9 @@ object PdfExtractor {
                 val rotation = page.rotation
                 val pageW = if (rotation == 90 || rotation == 270) cropBox.height else cropBox.width
                 val pageH = if (rotation == 90 || rotation == 270) cropBox.width else cropBox.height
+                val hasImages = try {
+                    page.resources?.xObjectNames?.any() == true
+                } catch (_: Exception) { false }
 
                 val collector = PageLineCollector(pageIdx, pageW.coerceAtLeast(1f), pageH.coerceAtLeast(1f))
                 collector.sortByPosition = true
@@ -99,9 +114,11 @@ object PdfExtractor {
                         lineCount = rawLines.size,
                         replacementCharCount = replacementChars,
                         overlappingLineCount = 0,
-                        columnGapScore = if (hasCenterSplit) 0.5f else 0f
+                        columnGapScore = if (hasCenterSplit) 0.5f else 0f,
+                        hasEmbeddedImages = hasImages
                     )
                 )
+                pageRoutes[pageIdx] = route.decision
                 Log.d(TAG, "Page $pageIdx route=${route.decision} conf=${route.confidence} (${route.reason})")
 
                 when (route.decision) {
@@ -111,7 +128,7 @@ object PdfExtractor {
                             allPageLines[pageIdx] = GeometricReadingOrder.orderLines(rawLines) { it.rect }
                         }
                     }
-                    PageRouteDecision.GEOMETRIC_XY_CUT -> {
+                    PageRouteDecision.PP_DOCLAYOUT_S, PageRouteDecision.GEOMETRIC_XY_CUT -> {
                         allPageLines[pageIdx] = GeometricReadingOrder.orderLines(rawLines) { it.rect }
                     }
                     PageRouteDecision.ACCEPT_NATIVE -> {
@@ -127,30 +144,57 @@ object PdfExtractor {
             var orderIdx = 0
             var ocrPagesCount = 0
 
-            // Open PdfRenderer only if we actually have scanned pages needing OCR
+            val needsRenderer = (enableOcrFallback && scannedPages.isNotEmpty()) ||
+                pageRoutes.values.any { it == PageRouteDecision.PP_DOCLAYOUT_S }
             var pdfRenderer: PdfRenderer? = null
             var pfd: ParcelFileDescriptor? = null
-            if (enableOcrFallback && scannedPages.isNotEmpty()) {
+            if (needsRenderer) {
                 try {
                     pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                     pdfRenderer = PdfRenderer(pfd)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Could not open PdfRenderer for OCR: ${e.message}")
+                    Log.w(TAG, "Could not open PdfRenderer: ${e.message}")
                 }
             }
 
             try {
                 for (pageIdx in 0 until pageCount) {
                     val nativeLines = allPageLines[pageIdx]
+                    val pageDetections = if (pageRoutes[pageIdx] == PageRouteDecision.PP_DOCLAYOUT_S &&
+                        pdfRenderer != null && pageIdx < pdfRenderer.pageCount
+                    ) {
+                        runLayoutOnPage(pdfRenderer, pageIdx)
+                    } else emptyList()
+
+                    val pageBlocks = mutableListOf<DocumentBlock>()
                     if (nativeLines != null) {
-                        val pageBlocks = groupLinesIntoBlocks(
+                        val grouped = groupLinesIntoBlocks(
                             lines = nativeLines,
                             documentId = documentId,
                             pageIndex = pageIdx,
                             repeatedFurnitureKeys = repeatedFurnitureKeys,
-                            startOrderIndex = orderIdx
+                            startOrderIndex = orderIdx,
+                            layoutDetections = pageDetections
                         )
-                        blocks.addAll(pageBlocks)
+                        // Content Integrity check: recover conservatively if unexplained token loss occurs
+                        val integrity = ContentIntegrity.verifyPageIntegrity(
+                            pageIndex = pageIdx,
+                            sourceTexts = nativeLines.map { it.text },
+                            outputBlocks = grouped
+                        )
+                        if (integrity.fallbackTriggered) {
+                            val conservative = groupLinesIntoBlocks(
+                                lines = nativeLines,
+                                documentId = documentId,
+                                pageIndex = pageIdx,
+                                repeatedFurnitureKeys = emptySet(),
+                                startOrderIndex = orderIdx,
+                                layoutDetections = emptyList()
+                            )
+                            pageBlocks.addAll(conservative)
+                        } else {
+                            pageBlocks.addAll(grouped)
+                        }
                         orderIdx += pageBlocks.size
                     }
 
@@ -160,14 +204,18 @@ object PdfExtractor {
                             val nativeRects = nativeLines?.map { it.rect }.orEmpty()
                             val ocrBlocks = runOcrOnPage(renderer, pageIdx, documentId, orderIdx)
                                 .filter { b ->
-                                    val firstRect = b.anchor.rects.firstOrNull()
-                                    firstRect == null || !DocumentRouter.overlapsNative(firstRect, nativeRects)
+                                    if (nativeRects.isEmpty()) true
+                                    else {
+                                        val firstRect = b.anchor.rects.firstOrNull()
+                                        firstRect == null || !DocumentRouter.overlapsNative(firstRect, nativeRects, iouThreshold = 0.65f)
+                                    }
                                 }
-                            blocks.addAll(ocrBlocks)
+                            pageBlocks.addAll(ocrBlocks)
                             orderIdx += ocrBlocks.size
                             if (ocrBlocks.isNotEmpty()) ocrPagesCount++
                         }
                     }
+                    blocks.addAll(pageBlocks)
                 }
             } finally {
                 try { pdfRenderer?.close() } catch (_: Exception) {}
@@ -206,6 +254,28 @@ object PdfExtractor {
             try {
                 document?.close()
             } catch (_: Exception) {}
+        }
+    }
+
+    private fun runLayoutOnPage(renderer: PdfRenderer, pageIndex: Int): List<LayoutDetection> {
+        val detector = getLayoutDetector() ?: return emptyList()
+        var page: PdfRenderer.Page? = null
+        var bitmap: Bitmap? = null
+        return try {
+            page = renderer.openPage(pageIndex)
+            val scale = (960f / maxOf(page.width, page.height).coerceAtLeast(1)).coerceIn(0.5f, 1.5f)
+            val w = (page.width * scale).toInt().coerceAtLeast(64)
+            val h = (page.height * scale).toInt().coerceAtLeast(64)
+            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(android.graphics.Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            detector.detect(bitmap)
+        } catch (e: Exception) {
+            Log.w(TAG, "Layout detection page $pageIndex error: ${e.message}")
+            emptyList()
+        } finally {
+            try { page?.close() } catch (_: Exception) {}
+            try { bitmap?.recycle() } catch (_: Exception) {}
         }
     }
 
@@ -261,31 +331,55 @@ object PdfExtractor {
         documentId: String,
         pageIndex: Int,
         repeatedFurnitureKeys: Set<String>,
-        startOrderIndex: Int
+        startOrderIndex: Int,
+        layoutDetections: List<LayoutDetection> = emptyList()
     ): List<DocumentBlock> {
         if (lines.isEmpty()) return emptyList()
 
-        // Column detection: check if substantial left & right lines exist separated around x=0.48..0.52
-        val leftLines = lines.filter { it.rect.right < 0.50f }
-        val rightLines = lines.filter { it.rect.left > 0.50f }
-        val isTwoColumn = leftLines.size >= 5 && rightLines.size >= 5
+        // Extract structured tables inside PP-DocLayout-S table regions first so cells aren't flattened
+        val tableDetections = layoutDetections.filter { it.blockType == BlockType.TABLE }
+        val consumedLineIndices = mutableSetOf<Int>()
+        val tableBlocks = mutableListOf<Pair<Float, DocumentBlock>>()
+        var order = startOrderIndex
 
-        val orderedLines = if (isTwoColumn) {
-            val fullWidthTop = lines.filter {
-                it.rect.left < 0.45f && it.rect.right > 0.55f && it.rect.top < 0.35f
+        for (tblDet in tableDetections) {
+            val tblIndices = lines.indices.filter { idx ->
+                val r = lines[idx].rect
+                val cx = (r.left + r.right) * 0.5f
+                val cy = (r.top + r.bottom) * 0.5f
+                cx in tblDet.rect.left..tblDet.rect.right && cy in tblDet.rect.top..tblDet.rect.bottom
             }
-            val leftCol = lines.filter { it !in fullWidthTop && it.rect.left < 0.49f }
-                .sortedBy { it.rect.top }
-            val rightCol = lines.filter { it !in fullWidthTop && it !in leftCol }
-                .sortedBy { it.rect.top }
-            fullWidthTop.sortedBy { it.rect.top } + leftCol + rightCol
-        } else {
-            lines
+            if (tblIndices.size >= 4) {
+                val tbl = TableReconstructor.reconstructFromSpans(
+                    tblIndices.map { TableCellSpan(lines[it].text, lines[it].rect) }
+                )
+                if (tbl != null) {
+                    consumedLineIndices.addAll(tblIndices)
+                    tableBlocks.add(
+                        tblDet.rect.top to DocumentBlock(
+                            id = "${documentId}_p${pageIndex}_tbl_${order++}",
+                            documentId = documentId,
+                            orderIndex = order,
+                            type = BlockType.TABLE,
+                            displayText = tbl.toDisplayText(),
+                            speakableText = tbl.toSpeakableText(),
+                            anchor = SourceAnchor(pageIndex = pageIndex, rects = listOf(tbl.bounds)),
+                            includeInSpeech = true
+                        )
+                    )
+                }
+            }
         }
 
+        val remainingLines = lines.indices.filter { it !in consumedLineIndices }.map { lines[it] }
+        if (remainingLines.isEmpty()) {
+            return tableBlocks.sortedBy { it.first }.map { it.second }
+        }
+
+        val orderedLines = GeometricReadingOrder.orderLines(remainingLines) { it.rect }
+
         val blocks = mutableListOf<DocumentBlock>()
-        var order = startOrderIndex
-        val bodyFontSize = lines.map { it.fontSize }.sorted().let { it[it.size / 2] }
+        val bodyFontSize = remainingLines.map { it.fontSize }.sorted().let { it[it.size / 2] }
 
         val currentText = StringBuilder()
         val currentRects = mutableListOf<NormalizedRect>()
@@ -368,7 +462,12 @@ object PdfExtractor {
         }
         flushBlock()
 
-        return blocks
+        if (tableBlocks.isEmpty()) return blocks
+        // Merge reconstructed table blocks back into reading order by Y-position
+        val merged = (blocks.map { (it.anchor.rects.firstOrNull()?.top ?: 0f) to it } + tableBlocks)
+            .sortedBy { it.first }
+            .map { it.second }
+        return merged
     }
 
     /**

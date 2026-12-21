@@ -17,9 +17,9 @@ class KokoroModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "PhononModelManager"
-        const val BUNDLED_VARIANT_ID = "phonon_31m_en_q4k"
-        private const val ASSET_ROOT = "phonon_31m_en"
-        private const val ASSET_VERSION = "phonon_31m_en_q4k_v3_42voices"
+        const val BUNDLED_VARIANT_ID = "phonon_13m_en_q8"
+        private const val ASSET_ROOT = "phonon_13m_en"
+        private const val ASSET_VERSION = "phonon_13m_en_q8_v1_42voices"
     }
 
     private val installLock = Any()
@@ -50,16 +50,16 @@ class KokoroModelManager(private val context: Context) {
             stagingDir.mkdirs()
             File(stagingDir, "voice_bank").mkdirs()
 
-            val requiredBytes = 75L * 1024 * 1024
+            val requiredBytes = 42L * 1024 * 1024
             val avail = getAvailableStorageBytes()
             if (avail < requiredBytes) {
-                return Result.failure(IllegalStateException("Insufficient storage to unpack bundled voice engine (${avail / (1024 * 1024)} MB free, need 75 MB)"))
+                return Result.failure(IllegalStateException("Insufficient storage to unpack bundled voice engine (${avail / (1024 * 1024)} MB free, need 42 MB)"))
             }
 
             val coreFiles = listOf(
                 "config.json",
                 "tokenizer.json",
-                "model.q4k.gguf",
+                "model.q8.gguf",
                 "default-voice.safetensors",
                 "voices_manifest.json"
             )
@@ -99,7 +99,9 @@ class KokoroModelManager(private val context: Context) {
             }
             stagingDir.deleteRecursively()
 
-            Log.i(TAG, "Bundled Phonon 31M Q4_K + ${voiceAssets.size} English voices unpacked to ${targetDir.absolutePath}")
+            // Clean up legacy 31M model directory after 13.3M staging succeeds
+            File(modelsRoot, "phonon_31m_en_q4k").deleteRecursively()
+            Log.i(TAG, "Bundled Phonon 13.3M Q8 + ${voiceAssets.size} English voices unpacked to ${targetDir.absolutePath}")
             Result.success(targetDir)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to unpack bundled Phonon model: ${e.message}", e)

@@ -52,47 +52,44 @@ fun DocumentCard(
 ) {
     var showMenu by remember { mutableStateOf(false) }
 
-    val (coverTop, coverBottom, typeLabel) = when (document.type) {
-        DocumentType.PDF -> Triple(Color(0xFF5D2D27), Color(0xFF341815), "PDF")
-        DocumentType.DOCX -> Triple(Color(0xFF2B4B3B), Color(0xFF172B21), "DOCX")
-        DocumentType.EPUB -> Triple(Color(0xFF47335D), Color(0xFF281B36), "EPUB")
-        DocumentType.TEXT -> Triple(Color(0xFF5C4B33), Color(0xFF32281A), "TXT")
+    val (coverBg, typeLabel) = when (document.type) {
+        DocumentType.PDF -> Pair(Color(0xFF282625), "PDF")
+        DocumentType.DOCX -> Pair(Color(0xFF202825), "DOCX")
+        DocumentType.EPUB -> Pair(Color(0xFF24262A), "EPUB")
+        DocumentType.TEXT -> Pair(Color(0xFF272725), "TXT")
     }
+    val cleanTitle = document.title
+        .replace(Regex("""\.(pdf|docx|epub|txt)$""", RegexOption.IGNORE_CASE), "")
+        .replace('_', ' ')
+        .trim()
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Typographic miniature cover
+        // Minimalist editorial cover tile
         Box(
             modifier = Modifier
-                .width(58.dp)
-                .height(80.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Brush.verticalGradient(listOf(coverTop, coverBottom)))
+                .width(56.dp)
+                .height(78.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(coverBg)
                 .padding(6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .align(Alignment.TopStart)
-            ) {
-                Text(
-                    text = typeLabel,
-                    color = Color.White,
-                    fontSize = 8.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
             Text(
-                text = document.title,
-                color = Color(0xFFFFF4DF),
+                text = typeLabel,
+                color = Color(0xFFA3A3A3),
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.align(Alignment.TopStart)
+            )
+            Text(
+                text = cleanTitle,
+                color = Color(0xFFF5F5F5),
                 fontSize = 9.sp,
                 lineHeight = 11.sp,
                 fontWeight = FontWeight.Medium,
@@ -109,7 +106,7 @@ fun DocumentCard(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.Center
         ) {
-            val subtitle = document.author?.takeIf { it.isNotBlank() }
+            val subtitle = document.author?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
                 ?: document.collectionName?.takeIf { it.isNotBlank() }
             if (subtitle != null) {
                 Text(
@@ -123,7 +120,7 @@ fun DocumentCard(
             }
 
             Text(
-                text = document.title.replace('_', ' '),
+                text = cleanTitle,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onBackground,

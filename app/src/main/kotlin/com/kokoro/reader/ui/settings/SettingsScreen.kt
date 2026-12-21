@@ -357,17 +357,19 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Engine: Phonon 31M EN Q4_K (${settings.inferenceThreads} CPU threads, 24 kHz mono) • 42 English voices",
+                    "Engine: Phonon 13.3M EN Q8 (${settings.inferenceThreads} CPU threads, 24 kHz mono) • 42 English voices",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    "Open-Source Notices:\n" +
-                        "• Gradium Phonon 31M & xn-ptts (Apache 2.0)\n" +
+                    "Open-Source & Model Notices:\n" +
+                        "• Gradium Phonon 13.3M EN (CC BY-NC 4.0 — personal, non-commercial use)\n" +
+                        "• Gradium xn-ptts Runtime (Apache 2.0 / MIT)\n" +
                         "• Gradium Phonon Voices (42 English embeddings, Apache 2.0, rev 48cc4f31)\n" +
-                        "• AndroidX Media3, Room, Jetpack Compose (Apache 2.0)\n" +
-                        "• PdfBox-Android (Apache 2.0)\n" +
+                        "• PP-DocLayout-S ONNX (Apache 2.0)\n" +
+                        "• AndroidX Media3, Room, Jetpack Compose, WorkManager (Apache 2.0)\n" +
+                        "• PdfBox-Android & ONNX Runtime (Apache 2.0 / MIT)\n" +
                         "• Google ML Kit Text Recognition (on-device Latin OCR)\n" +
                         "• Java Native Access / JNA (LGPL 2.1 / Apache 2.0)",
                     style = MaterialTheme.typography.bodySmall,

@@ -176,19 +176,19 @@ fun AudioControlsBar(
                 }
             }
 
-            // Elapsed & Remaining labels
+            // Elapsed & Remaining time only (no redundant percentage/word-count clutter)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "$elapsedMins min • $percentInt%",
+                    text = "$elapsedMins min",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = if (totalWords > 0) "$remainingMins min left • $totalWords words" else "",
+                    text = if (totalWords > 0) "$remainingMins min left" else "",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -261,15 +261,12 @@ fun AudioControlsBar(
                     }
                 }
 
-                // Prominent Central Play/Pause Button
+                // High-contrast monochromatic central Play/Pause button
                 Surface(
                     onClick = onPlayPauseClicked,
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 6.dp,
-                    modifier = Modifier
-                        .size(62.dp)
-                        .shadow(8.dp, CircleShape)
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.size(56.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         if (isBuffering ||
@@ -278,8 +275,8 @@ fun AudioControlsBar(
                             playbackState is AudioPlaybackState.Preparing
                         ) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(26.dp),
-                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp),
+                                color = MaterialTheme.colorScheme.background,
                                 strokeWidth = 2.5.dp
                             )
                         } else {
@@ -287,8 +284,8 @@ fun AudioControlsBar(
                             Icon(
                                 imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (isPlaying) "Pause narration" else "Play narration",
-                                modifier = Modifier.size(32.dp),
-                                tint = MaterialTheme.colorScheme.primary
+                                modifier = Modifier.size(30.dp),
+                                tint = MaterialTheme.colorScheme.background
                             )
                         }
                     }
@@ -403,16 +400,6 @@ fun AudioControlsBar(
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(2.dp))
-
-            // Footer: Elapsed / Total Reading Minutes
-            Text(
-                text = "$elapsedMins/$totalMins minutes read • ${currentVoice.name}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.CenterHorizontally)
-            )
         }
     }
 }

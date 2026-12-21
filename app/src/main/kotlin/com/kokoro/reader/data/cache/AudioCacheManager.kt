@@ -27,7 +27,7 @@ class AudioCacheManager(
         segmentIndex: Int,
         text: String,
         voiceId: String,
-        modelVersion: String = "phonon31m_q4k_v3"
+        modelVersion: String = "phonon13m_q8_v1"
     ): String {
         val hash = hashText(text)
         return "${documentId}_${segmentIndex}_${hash}_${voiceId}_${modelVersion}"
@@ -150,7 +150,7 @@ class AudioCacheManager(
 
     private fun previewFileName(voiceId: String): String {
         val sampleHash = hashText(com.kokoro.reader.data.model.KokoroVoice.PREVIEW_SAMPLE_TEXT)
-        return "preview_${voiceId}_${sampleHash}_phonon31m_q4k.pcm"
+        return "preview_${voiceId}_${sampleHash}_phonon13m_q8.pcm"
     }
 
     suspend fun getCachedVoicePreview(voiceId: String): ByteArray? = withContext(Dispatchers.IO) {

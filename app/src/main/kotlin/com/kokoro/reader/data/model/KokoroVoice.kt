@@ -57,7 +57,7 @@ data class KokoroVoice(
             return synchronized(this) {
                 cachedCatalog?.let { return@synchronized it }
                 val parsed = try {
-                    val jsonStr = context.assets.open("phonon_31m_en/voices_manifest.json")
+                    val jsonStr = context.assets.open("phonon_13m_en/voices_manifest.json")
                         .bufferedReader(Charsets.UTF_8)
                         .use { it.readText() }
                     parseManifestJson(jsonStr)

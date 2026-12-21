@@ -25,6 +25,7 @@ app/libs/*.jar
 *.aab
 model_cache/
 audio_cache/
+rollback_models/
 *.pcm
 *.wav
 screenshots/

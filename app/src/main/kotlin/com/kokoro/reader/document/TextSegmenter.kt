@@ -75,16 +75,22 @@ object TextSegmenter {
      * Segments ordered DocumentBlocks into speakable TextSegments while preserving
      * source block identity, pageIndex, and normalized bounding rectangles.
      */
-    fun segmentBlocks(documentId: String, blocks: List<DocumentBlock>): List<TextSegment> {
+    fun segmentBlocks(
+        documentId: String,
+        blocks: List<DocumentBlock>,
+        startSegmentIndex: Int = 0,
+        startParagraphIndex: Int = 0,
+        startCharOffset: Int = 0
+    ): List<TextSegment> {
         val segments = mutableListOf<TextSegment>()
-        var segmentIndex = 0
-        var charOffset = 0
+        var segmentIndex = startSegmentIndex
+        var charOffset = startCharOffset
 
         for ((bIdx, block) in blocks.withIndex()) {
             if (!block.includeInSpeech || block.speakableText.isBlank()) continue
 
             val sentences = splitIntoSentences(block.speakableText.trim())
-            val chunked = createAdaptiveChunks(sentences, isFirstChunk = segments.isEmpty())
+            val chunked = createAdaptiveChunks(sentences, isFirstChunk = segments.isEmpty() && startSegmentIndex == 0)
 
             for (chunk in chunked) {
                 val chunkText = chunk.joinToString(" ")
@@ -98,7 +104,7 @@ object TextSegmenter {
                         id = "${documentId}_seg_$segmentIndex",
                         documentId = documentId,
                         index = segmentIndex,
-                        paragraphIndex = bIdx,
+                        paragraphIndex = startParagraphIndex + bIdx,
                         text = chunkText,
                         normalizedText = normalized,
                         startCharOffset = startOffset,

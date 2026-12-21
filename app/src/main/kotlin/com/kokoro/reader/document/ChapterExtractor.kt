@@ -22,14 +22,18 @@ object ChapterExtractor {
         RegexOption.IGNORE_CASE
     )
 
-    fun extractChapters(blocks: List<DocumentBlock>, segments: List<TextSegment>): List<ChapterEntry> {
+    fun extractChapters(
+        blocks: List<DocumentBlock>,
+        segments: List<TextSegment>,
+        minChapters: Int = 2
+    ): List<ChapterEntry> {
         if (blocks.isEmpty() || segments.isEmpty()) return emptyList()
 
         val firstSegByBlockId = mutableMapOf<String, Int>()
-        for ((idx, seg) in segments.withIndex()) {
+        for (seg in segments) {
             val bid = seg.blockId ?: continue
             if (!firstSegByBlockId.containsKey(bid)) {
-                firstSegByBlockId[bid] = idx
+                firstSegByBlockId[bid] = seg.index
             }
         }
 
@@ -51,8 +55,8 @@ object ChapterExtractor {
             )
         }
 
-        // Only expose Contents when at least 2 distinct chapters/headings exist
-        return if (candidates.size >= 2) candidates else emptyList()
+        // Only expose Contents when at least [minChapters] distinct chapters/headings exist
+        return if (candidates.size >= minChapters) candidates else emptyList()
     }
 
     fun firstSegmentForPage(segments: List<TextSegment>, pageIndex: Int): Int? {

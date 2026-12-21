@@ -1,18 +1,24 @@
 package com.kokoro.reader.ui.reader
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.kokoro.reader.BuildConfig
 import com.kokoro.reader.KokoroReaderApp
 import com.kokoro.reader.audio.AudioPlaybackState
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.NarrationCoordinator
 import com.kokoro.reader.audio.PreparationWorker
+import com.kokoro.reader.data.cache.DocumentIndexManifest
+import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.Bookmark
 import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.DocumentItem
+import com.kokoro.reader.data.model.DocumentType
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.TextSegment
+import java.io.File
 import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.preferences.ReaderSettings
 import com.kokoro.reader.data.repository.DocumentRepository
@@ -64,6 +70,15 @@ data class ReaderUiState(
     val errorMessage: String? = null,
     val chapters: List<ChapterEntry> = emptyList(),
     val pageCount: Int = 0,
+    val totalSegments: Int = 0,
+    val totalWords: Int = 0,
+    val windowStartIndex: Int = 0,
+    val isFullDocumentLoaded: Boolean = false,
+    val isPagedMode: Boolean = false,
+    val initialOriginalPageIndex: Int = 0,
+    val blockTypesById: Map<String, BlockType> = emptyMap(),
+    val headingLevelsById: Map<String, Int> = emptyMap(),
+    val imageBlocksAfterBlockId: Map<String, List<DocumentBlock>> = emptyMap(),
     val searchQuery: String = "",
     val searchMatches: List<SearchMatch> = emptyList(),
     val activeMatchIdx: Int = -1,
@@ -72,7 +87,16 @@ data class ReaderUiState(
     val webReadAloudPrompt: WebReadAloudPrompt = WebReadAloudPrompt.None,
     val isWebReadAloudBusy: Boolean = false,
     val webPrepStage: String? = null
-)
+) {
+    fun segmentByGlobalIndex(globalIndex: Int): TextSegment? {
+        if (segments.isEmpty()) return null
+        val local = globalIndex - windowStartIndex
+        if (local in segments.indices && segments[local].index == globalIndex) {
+            return segments[local]
+        }
+        return segments.firstOrNull { it.index == globalIndex }
+    }
+}
 
 class ReaderViewModel(
     private val documentRepository: DocumentRepository,
@@ -85,6 +109,8 @@ class ReaderViewModel(
     private val singleFlight = SingleFlightExecutor()
     private val loadGenId = AtomicLong(0L)
     private var loadDocJob: Job? = null
+    private var fullLoadJob: Job? = null
+    private var windowExtendJob: Job? = null
     private var bookmarkJob: Job? = null
     private var prepObserveJob: Job? = null
     private var webExtractJob: Job? = null
@@ -95,6 +121,9 @@ class ReaderViewModel(
 
     @Volatile private var loadedDocumentId: String? = null
     @Volatile private var pendingPlayForDocumentId: String? = null
+    @Volatile private var pinnedDocumentId: String? = null
+    @Volatile private var cachedManifest: DocumentIndexManifest? = null
+    @Volatile private var pagedCoordinatorSegments: List<TextSegment>? = null
 
     private val _uiState = MutableStateFlow(ReaderUiState())
     val uiState: StateFlow<ReaderUiState> = _uiState.asStateFlow()
@@ -123,10 +152,18 @@ class ReaderViewModel(
                 val state = _uiState.value
                 val myDocId = state.document?.id ?: return@collect
                 if (coordDocId == myDocId && seg != null && seg.index != state.activeSegmentIndex) {
+                    val maxIdx = maxOf(0, (state.totalSegments.takeIf { it > 0 } ?: state.segments.size) - 1)
+                    val nextIdx = seg.index.coerceIn(0, maxIdx)
                     _uiState.value = state.copy(
-                        activeSegmentIndex = seg.index.coerceIn(0, maxOf(0, state.segments.lastIndex)),
+                        activeSegmentIndex = nextIdx,
                         activeWordIndex = 0
                     )
+                    if (state.isPagedMode) {
+                        val winEnd = state.windowStartIndex + state.segments.size - 1
+                        if (nextIdx < state.windowStartIndex || nextIdx > winEnd - 6) {
+                            ensureUiWindowContains(nextIdx)
+                        }
+                    }
                 }
             }
         }
@@ -137,7 +174,7 @@ class ReaderViewModel(
                 val state = _uiState.value
                 val myDocId = state.document?.id ?: return@collect
                 if (narrationCoordinator.activeDocumentId.value != myDocId) return@collect
-                val segment = state.segments.getOrNull(state.activeSegmentIndex)
+                val segment = state.segmentByGlobalIndex(state.activeSegmentIndex)
                 if (segment != null && segment.wordTokens.isNotEmpty()) {
                     val pState = playbackState.value
                     val measuredDur = if (pState is AudioPlaybackState.Playing && pState.totalDurationMs > 0L) {
@@ -156,11 +193,19 @@ class ReaderViewModel(
     }
 
     fun loadDocument(documentId: String) {
+        val tOpen = SystemClock.elapsedRealtime()
         val myGen = loadGenId.incrementAndGet()
         loadDocJob?.cancel()
+        fullLoadJob?.cancel()
+        windowExtendJob?.cancel()
         bookmarkJob?.cancel()
         prepObserveJob?.cancel()
         loadedDocumentId = null
+        cachedManifest = null
+        pagedCoordinatorSegments = null
+        pinnedDocumentId?.takeIf { it != documentId }?.let { documentRepository.unpinDocument(it) }
+        pinnedDocumentId = documentId
+        documentRepository.pinActiveDocument(documentId)
         _uiState.value = _uiState.value.copy(isLoadingDocument = true, errorMessage = null)
 
         loadDocJob = viewModelScope.launch {
@@ -171,50 +216,168 @@ class ReaderViewModel(
                 return@launch
             }
 
-            val blocks = documentRepository.loadDocumentBlocks(documentId)
-            if (loadGenId.get() != myGen) return@launch
-            val segments = documentRepository.loadDocumentSegments(documentId)
-            if (loadGenId.get() != myGen) return@launch
-
-            val chapters = ChapterExtractor.extractChapters(blocks, segments)
-            val pageCount = ((blocks.mapNotNull { it.anchor.pageIndex }.maxOrNull() ?: -1) + 1).coerceAtLeast(0)
             val isAlreadyActive = narrationCoordinator.isDocumentActive(documentId)
             val voice = if (isAlreadyActive) narrationCoordinator.currentVoice else KokoroVoice.findById(doc.lastVoiceId)
             val speed = if (isAlreadyActive) narrationCoordinator.currentSpeed else doc.lastPlaybackSpeed
-            val initialIndex = if (isAlreadyActive) {
-                narrationCoordinator.activeSegmentIndex.coerceIn(0, maxOf(0, segments.size - 1))
-            } else {
-                doc.currentSegmentIndex.coerceIn(0, maxOf(0, segments.size - 1))
+            val anchorGuess = (if (isAlreadyActive) narrationCoordinator.activeSegmentIndex else doc.currentSegmentIndex).coerceAtLeast(0)
+
+            // Stage 0 fast path: Original PDF renders saved page immediately without waiting for Clean text reconstruction
+            val wantOriginalPdf = settings.value.readerViewMode == "ORIGINAL" &&
+                doc.type == DocumentType.PDF &&
+                doc.filePath.isNotBlank() &&
+                File(doc.filePath).exists()
+            if (wantOriginalPdf) {
+                val quickManifest = documentRepository.readCachedManifest(doc)
+                if (loadGenId.get() != myGen) return@launch
+                cachedManifest = quickManifest
+                val quickPage = quickManifest?.resolvePageForSegment(anchorGuess) ?: 0
+                val quickTotalSegs = quickManifest?.totalSegments ?: doc.totalSegments
+                val clampedAnchor = anchorGuess.coerceIn(0, maxOf(0, quickTotalSegs - 1))
+                _uiState.value = _uiState.value.copy(
+                    document = doc,
+                    isLoadingDocument = false,
+                    blocks = emptyList(),
+                    segments = emptyList(),
+                    chapters = quickManifest?.chapters ?: emptyList(),
+                    pageCount = quickManifest?.pageCount ?: 0,
+                    totalSegments = quickTotalSegs,
+                    totalWords = quickManifest?.totalWords ?: doc.wordCount,
+                    windowStartIndex = 0,
+                    isFullDocumentLoaded = false,
+                    initialOriginalPageIndex = quickPage,
+                    blockTypesById = quickManifest?.blockTypesById ?: emptyMap(),
+                    headingLevelsById = quickManifest?.headingLevelsById ?: emptyMap(),
+                    imageBlocksAfterBlockId = emptyMap(),
+                    activeSegmentIndex = clampedAnchor,
+                    currentVoice = voice,
+                    currentSpeed = speed
+                )
+                if (BuildConfig.DEBUG) {
+                    Log.d("OpenDiag", "orig_pdf_ready id=${doc.id} page=$quickPage ms=${SystemClock.elapsedRealtime() - tOpen}")
+                }
             }
+
+            // Stage 1: Priority window load from binary chunk cache (or single rebuild on miss/version bump)
+            val window = documentRepository.openDocumentPriorityWindow(doc, anchorGuess)
+            if (loadGenId.get() != myGen) return@launch
+
+            val manifest = window.manifest
+            cachedManifest = manifest
+            val initialIndex = anchorGuess.coerceIn(0, maxOf(0, manifest.totalSegments - 1))
+            val initialPage = manifest.resolvePageForSegment(initialIndex)
+            val usePagedMode = window.isWindowOnly && manifest.totalSegments > DocumentRepository.FULL_LOAD_SEGMENT_THRESHOLD
+            val pagedList = if (usePagedMode) documentRepository.createPagedSegmentList(manifest) else null
+            pagedCoordinatorSegments = pagedList
 
             loadedDocumentId = documentId
             _uiState.value = _uiState.value.copy(
                 document = doc,
                 isLoadingDocument = false,
-                blocks = blocks,
-                segments = segments,
-                chapters = chapters,
-                pageCount = pageCount,
+                blocks = emptyList(),
+                segments = window.segments,
+                chapters = manifest.chapters,
+                pageCount = manifest.pageCount,
+                totalSegments = manifest.totalSegments,
+                totalWords = manifest.totalWords,
+                windowStartIndex = window.windowStartIndex,
+                isFullDocumentLoaded = !window.isWindowOnly || usePagedMode,
+                isPagedMode = usePagedMode,
+                initialOriginalPageIndex = initialPage,
+                blockTypesById = manifest.blockTypesById,
+                headingLevelsById = manifest.headingLevelsById,
+                imageBlocksAfterBlockId = window.imageBlocksAfterBlockId,
                 activeSegmentIndex = initialIndex,
                 currentVoice = voice,
                 currentSpeed = speed
             )
+            if (BuildConfig.DEBUG) {
+                Log.d(
+                    "OpenDiag",
+                    "ui_first_ready id=${doc.id} win=${window.segments.size}/${manifest.totalSegments} " +
+                        "full=${!window.isWindowOnly} paged=$usePagedMode ms=${SystemClock.elapsedRealtime() - tOpen}"
+                )
+            }
 
-            narrationCoordinator.prepareDocument(
-                documentId = documentId,
-                title = doc.title,
-                documentSegments = segments,
-                startIndex = initialIndex,
-                voice = voice,
-                speed = speed,
-                coverImagePath = doc.coverImagePath,
-                preserveIfActive = true
-            )
+            if (usePagedMode && pagedList != null) {
+                // Huge book mode: bind immutable chunk-backed list directly (O(1) RAM, zero 8s full_bin load, zero OOM!)
+                narrationCoordinator.prepareDocument(
+                    documentId = documentId,
+                    title = doc.title,
+                    documentSegments = pagedList,
+                    startIndex = initialIndex,
+                    voice = voice,
+                    speed = speed,
+                    coverImagePath = doc.coverImagePath,
+                    preserveIfActive = true
+                )
+                if (pendingPlayForDocumentId == documentId) {
+                    pendingPlayForDocumentId = null
+                    narrationCoordinator.play(initialIndex, 0)
+                }
+            } else if (!window.isWindowOnly) {
+                // Full document already available: safe to bind NarrationCoordinator immediately
+                narrationCoordinator.prepareDocument(
+                    documentId = documentId,
+                    title = doc.title,
+                    documentSegments = window.segments,
+                    startIndex = initialIndex,
+                    voice = voice,
+                    speed = speed,
+                    coverImagePath = doc.coverImagePath,
+                    preserveIfActive = true
+                )
+                if (pendingPlayForDocumentId == documentId) {
+                    pendingPlayForDocumentId = null
+                    narrationCoordinator.play(initialIndex, 0)
+                }
+            } else {
+                // Stage 2: Load remaining binary chunks in background for small/medium docs (<= 4000 segments)
+                fullLoadJob = viewModelScope.launch {
+                    if (narrationCoordinator.isActivelyPlayingOrBuffering() &&
+                        narrationCoordinator.activeDocumentId.value != documentId
+                    ) {
+                        delay(150)
+                    }
+                    val full = documentRepository.loadFullProcessedDocument(doc, manifest)
+                    if (loadGenId.get() != myGen) return@launch
 
-            // Execute deferred Play request if user tapped Play before document finished loading
-            if (pendingPlayForDocumentId == documentId) {
-                pendingPlayForDocumentId = null
-                narrationCoordinator.play(initialIndex, 0)
+                    val currentState = _uiState.value
+                    _uiState.value = currentState.copy(
+                        segments = full.segments,
+                        windowStartIndex = 0,
+                        isFullDocumentLoaded = true,
+                        isPagedMode = false,
+                        totalSegments = full.manifest.totalSegments,
+                        totalWords = full.manifest.totalWords,
+                        pageCount = full.manifest.pageCount,
+                        chapters = full.manifest.chapters,
+                        blockTypesById = full.manifest.blockTypesById,
+                        headingLevelsById = full.manifest.headingLevelsById,
+                        imageBlocksAfterBlockId = full.imageBlocksAfterBlockId
+                    )
+                    if (BuildConfig.DEBUG) {
+                        Log.d(
+                            "OpenDiag",
+                            "ui_full_ready id=${doc.id} segs=${full.segments.size} ms=${SystemClock.elapsedRealtime() - tOpen}"
+                        )
+                    }
+
+                    val bindStart = _uiState.value.activeSegmentIndex.coerceIn(0, maxOf(0, full.segments.size - 1))
+                    narrationCoordinator.prepareDocument(
+                        documentId = documentId,
+                        title = doc.title,
+                        documentSegments = full.segments,
+                        startIndex = bindStart,
+                        voice = voice,
+                        speed = speed,
+                        coverImagePath = doc.coverImagePath,
+                        preserveIfActive = true
+                    )
+                    if (pendingPlayForDocumentId == documentId) {
+                        pendingPlayForDocumentId = null
+                        narrationCoordinator.play(bindStart, 0)
+                    }
+                }
             }
 
             prepObserveJob = viewModelScope.launch {
@@ -239,21 +402,23 @@ class ReaderViewModel(
     }
 
     private fun ensureDocumentBoundToCoordinator(playIfUnbound: Boolean = false): Boolean {
-        val doc = _uiState.value.document
-        if (doc == null || loadedDocumentId != doc.id) {
+        val state = _uiState.value
+        val doc = state.document
+        if (doc == null || loadedDocumentId != doc.id || !state.isFullDocumentLoaded) {
             if (playIfUnbound && doc != null) {
                 pendingPlayForDocumentId = doc.id
             }
             return false
         }
         if (narrationCoordinator.activeDocumentId.value != doc.id) {
+            val coordSegs = pagedCoordinatorSegments ?: state.segments
             narrationCoordinator.prepareDocument(
                 documentId = doc.id,
                 title = doc.title,
-                documentSegments = _uiState.value.segments,
-                startIndex = _uiState.value.activeSegmentIndex,
-                voice = _uiState.value.currentVoice,
-                speed = _uiState.value.currentSpeed,
+                documentSegments = coordSegs,
+                startIndex = state.activeSegmentIndex,
+                voice = state.currentVoice,
+                speed = state.currentSpeed,
                 coverImagePath = doc.coverImagePath,
                 preserveIfActive = false
             )
@@ -261,16 +426,112 @@ class ReaderViewModel(
         return true
     }
 
+    /** Centers the bounded UI window around [targetGlobalIdx] for paged huge books. */
+    fun ensureUiWindowContains(targetGlobalIdx: Int) {
+        val state = _uiState.value
+        val manifest = cachedManifest ?: return
+        if (!state.isPagedMode || manifest.totalSegments == 0) return
+        val clamped = targetGlobalIdx.coerceIn(0, manifest.totalSegments - 1)
+        val winEnd = state.windowStartIndex + state.segments.size - 1
+        if (clamped in state.windowStartIndex..winEnd) return
+
+        val myGen = loadGenId.get()
+        windowExtendJob?.cancel()
+        windowExtendJob = viewModelScope.launch {
+            val start = (clamped - 25).coerceAtLeast(0)
+            val end = (clamped + 95).coerceAtMost(manifest.totalSegments - 1)
+            val segs = documentRepository.loadSegmentRange(manifest, start, end) ?: return@launch
+            if (loadGenId.get() != myGen || segs.isEmpty()) return@launch
+            _uiState.value = _uiState.value.copy(
+                segments = segs,
+                windowStartIndex = segs.first().index
+            )
+        }
+    }
+
+    /** Sliding window pagination while scrolling through a huge book (caps live Compose items at ~260). */
+    fun maybeExtendUiWindow(firstVisibleListIdx: Int, lastVisibleListIdx: Int) {
+        val state = _uiState.value
+        val manifest = cachedManifest ?: return
+        if (!state.isPagedMode || state.segments.isEmpty() || windowExtendJob?.isActive == true) return
+        val curStart = state.segments.first().index
+        val curEnd = state.segments.last().index
+        val myGen = loadGenId.get()
+        val maxWindow = 260
+        val step = 64
+
+        when {
+            lastVisibleListIdx >= state.segments.size - 12 && curEnd < manifest.totalSegments - 1 -> {
+                val addStart = curEnd + 1
+                val addEnd = (addStart + step - 1).coerceAtMost(manifest.totalSegments - 1)
+                windowExtendJob = viewModelScope.launch {
+                    val more = documentRepository.loadSegmentRange(manifest, addStart, addEnd) ?: return@launch
+                    if (loadGenId.get() != myGen || more.isEmpty()) return@launch
+                    val cur = _uiState.value
+                    val combined = cur.segments + more
+                    val trimmed = if (combined.size > maxWindow) combined.subList(combined.size - maxWindow, combined.size).toList() else combined
+                    _uiState.value = cur.copy(
+                        segments = trimmed,
+                        windowStartIndex = trimmed.first().index
+                    )
+                }
+            }
+            firstVisibleListIdx <= 10 && curStart > 0 -> {
+                val addEnd = curStart - 1
+                val addStart = (addEnd - step + 1).coerceAtLeast(0)
+                windowExtendJob = viewModelScope.launch {
+                    val more = documentRepository.loadSegmentRange(manifest, addStart, addEnd) ?: return@launch
+                    if (loadGenId.get() != myGen || more.isEmpty()) return@launch
+                    val cur = _uiState.value
+                    val combined = more + cur.segments
+                    val trimmed = if (combined.size > maxWindow) combined.subList(0, maxWindow).toList() else combined
+                    _uiState.value = cur.copy(
+                        segments = trimmed,
+                        windowStartIndex = trimmed.first().index
+                    )
+                }
+            }
+        }
+    }
+
+    private fun runWhenFullDocumentLoaded(action: () -> Unit) {
+        val state = _uiState.value
+        if (state.isFullDocumentLoaded) {
+            action()
+            return
+        }
+        val doc = state.document ?: return
+        val myGen = loadGenId.get()
+        viewModelScope.launch {
+            val full = documentRepository.loadFullProcessedDocument(doc, cachedManifest)
+            if (loadGenId.get() != myGen) return@launch
+            _uiState.value = _uiState.value.copy(
+                segments = full.segments,
+                windowStartIndex = 0,
+                isFullDocumentLoaded = true,
+                totalSegments = full.manifest.totalSegments,
+                totalWords = full.manifest.totalWords,
+                pageCount = full.manifest.pageCount,
+                chapters = full.manifest.chapters,
+                blockTypesById = full.manifest.blockTypesById,
+                headingLevelsById = full.manifest.headingLevelsById,
+                imageBlocksAfterBlockId = full.imageBlocksAfterBlockId
+            )
+            action()
+        }
+    }
+
     fun togglePlayPause() {
-        val doc = _uiState.value.document
-        if (doc == null || loadedDocumentId != doc.id) {
-            if (_uiState.value.isLoadingDocument && doc != null) {
+        val state = _uiState.value
+        val doc = state.document
+        if (doc == null || loadedDocumentId != doc.id || !state.isFullDocumentLoaded) {
+            if (doc != null && (state.isLoadingDocument || !state.isFullDocumentLoaded)) {
                 pendingPlayForDocumentId = doc.id
             }
             return
         }
         // If user pauses during webpage preparation, suppress autoplay once extraction completes
-        if (_uiState.value.isWebReadAloudBusy && webAutoPlayPermitted) {
+        if (state.isWebReadAloudBusy && webAutoPlayPermitted) {
             webAutoPlayPermitted = false
         }
         ensureDocumentBoundToCoordinator()
@@ -278,19 +539,32 @@ class ReaderViewModel(
     }
 
     fun seekToSegment(index: Int) {
-        if (!ensureDocumentBoundToCoordinator()) return
-        _uiState.value = _uiState.value.copy(
-            activeSegmentIndex = index,
+        val state = _uiState.value
+        val maxSeg = (state.totalSegments.takeIf { it > 0 } ?: state.segments.size) - 1
+        val safeIdx = if (maxSeg >= 0) index.coerceIn(0, maxSeg) else return
+        _uiState.value = state.copy(
+            activeSegmentIndex = safeIdx,
             activeWordIndex = 0,
             isAutoScrollSuspended = false
         )
-        narrationCoordinator.seekToSegment(index)
+        if (!state.isFullDocumentLoaded) {
+            runWhenFullDocumentLoaded {
+                ensureDocumentBoundToCoordinator()
+                narrationCoordinator.seekToSegment(safeIdx)
+            }
+            return
+        }
+        if (state.isPagedMode) {
+            ensureUiWindowContains(safeIdx)
+        }
+        if (!ensureDocumentBoundToCoordinator()) return
+        narrationCoordinator.seekToSegment(safeIdx)
     }
 
     fun seekToFraction(fraction: Float) {
-        val segs = _uiState.value.segments
-        if (segs.isEmpty()) return
-        val target = (fraction.coerceIn(0f, 1f) * segs.lastIndex).toInt().coerceIn(0, segs.lastIndex)
+        val total = _uiState.value.totalSegments.takeIf { it > 0 } ?: _uiState.value.segments.size
+        if (total <= 0) return
+        val target = (fraction.coerceIn(0f, 1f) * (total - 1)).toInt().coerceIn(0, total - 1)
         seekToSegment(target)
     }
 
@@ -301,12 +575,12 @@ class ReaderViewModel(
     }
 
     fun playFromWord(segmentIndex: Int, wordIndex: Int) {
-        if (!ensureDocumentBoundToCoordinator(playIfUnbound = true)) return
         _uiState.value = _uiState.value.copy(
             activeSegmentIndex = segmentIndex,
             activeWordIndex = wordIndex.coerceAtLeast(0),
             isAutoScrollSuspended = false
         )
+        if (!ensureDocumentBoundToCoordinator(playIfUnbound = true)) return
         narrationCoordinator.playFromWord(segmentIndex, wordIndex)
     }
 
@@ -613,19 +887,28 @@ class ReaderViewModel(
         onOpenNewDocument: (String) -> Unit
     ) {
         val appended = documentRepository.appendWebContinuation(doc, article)
-        val newBlocks = appended.allBlocks
+        val processed = appended.processedDocument
+        val manifest = processed.manifest
+        cachedManifest = manifest
         val newSegments = appended.allSegments
         val startSeg = appended.newSectionStartSegmentIndex
-        val chapters = ChapterExtractor.extractChapters(newBlocks, newSegments)
         val shouldPlay = webAutoPlayPermitted
         val newRev = webContentRevision.incrementAndGet()
 
         activeWebRequestKey = null
         _uiState.value = _uiState.value.copy(
             document = appended.updatedDocument,
-            blocks = newBlocks,
+            blocks = emptyList(),
             segments = newSegments,
-            chapters = chapters,
+            chapters = manifest.chapters,
+            pageCount = manifest.pageCount,
+            totalSegments = manifest.totalSegments,
+            totalWords = manifest.totalWords,
+            windowStartIndex = 0,
+            isFullDocumentLoaded = true,
+            blockTypesById = manifest.blockTypesById,
+            headingLevelsById = manifest.headingLevelsById,
+            imageBlocksAfterBlockId = processed.imageBlocksAfterBlockId,
             activeSegmentIndex = startSeg,
             activeWordIndex = 0,
             isAutoScrollSuspended = false,
@@ -653,8 +936,11 @@ class ReaderViewModel(
     }
 
     fun addBookmark() {
-        val doc = _uiState.value.document ?: return
-        val currentSeg = _uiState.value.segments.getOrNull(_uiState.value.activeSegmentIndex) ?: return
+        val state = _uiState.value
+        val doc = state.document ?: return
+        val currentSeg = state.segmentByGlobalIndex(state.activeSegmentIndex)
+            ?: pagedCoordinatorSegments?.getOrNull(state.activeSegmentIndex)
+            ?: return
         viewModelScope.launch {
             documentRepository.addBookmark(
                 documentId = doc.id,
@@ -673,10 +959,22 @@ class ReaderViewModel(
             _uiState.value = _uiState.value.copy(searchMatches = emptyList(), activeMatchIdx = -1)
             return
         }
-        val segs = _uiState.value.segments
+        val state = _uiState.value
+        if (!state.isFullDocumentLoaded) {
+            runWhenFullDocumentLoaded {
+                updateSearchQuery(query)
+            }
+            return
+        }
+        val segs = state.segments
+        val manifest = cachedManifest
         searchJob = viewModelScope.launch(Dispatchers.Default) {
             delay(180)
-            val matches = DocumentSearchEngine.search(segs, query)
+            val matches = if (state.isPagedMode && manifest != null) {
+                documentRepository.searchIndexedDocument(manifest, query)
+            } else {
+                DocumentSearchEngine.search(segs, query)
+            }
             _uiState.value = _uiState.value.copy(
                 searchMatches = matches,
                 activeMatchIdx = if (matches.isNotEmpty()) 0 else -1,
@@ -714,7 +1012,11 @@ class ReaderViewModel(
 
     fun goToPage(pageOneBased: Int): Boolean {
         val pageIdx = pageOneBased - 1
-        val segIdx = ChapterExtractor.firstSegmentForPage(_uiState.value.segments, pageIdx) ?: return false
+        val segIdx = if (!_uiState.value.isPagedMode && _uiState.value.isFullDocumentLoaded) {
+            ChapterExtractor.firstSegmentForPage(_uiState.value.segments, pageIdx)
+        } else {
+            cachedManifest?.pageStartSegments?.firstOrNull { it.first == pageIdx }?.second
+        } ?: return false
         seekToSegment(segIdx)
         return true
     }
@@ -738,9 +1040,14 @@ class ReaderViewModel(
 
     override fun onCleared() {
         loadDocJob?.cancel()
+        fullLoadJob?.cancel()
+        windowExtendJob?.cancel()
         bookmarkJob?.cancel()
         prepObserveJob?.cancel()
         webExtractJob?.cancel()
+        pinnedDocumentId?.let { documentRepository.unpinDocument(it) }
+        pinnedDocumentId = null
+        pagedCoordinatorSegments = null
         super.onCleared()
     }
 }

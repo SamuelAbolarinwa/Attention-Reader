@@ -146,9 +146,13 @@ fun ReaderScreen(
     var controlsHeightPx by remember { mutableStateOf(0) }
     val density = androidx.compose.ui.platform.LocalDensity.current
 
+    val activeListIndex = remember(uiState.segments, uiState.activeSegmentIndex) {
+        uiState.segments.indexOfFirst { it.index == uiState.activeSegmentIndex }
+    }
+
     fun scrollActiveLineIntoComfortBand(force: Boolean = false) {
-        if (uiState.segments.isEmpty()) return
-        val target = uiState.activeSegmentIndex.coerceIn(0, uiState.segments.lastIndex)
+        if (uiState.segments.isEmpty() || activeListIndex < 0) return
+        val target = activeListIndex
         val layoutInfo = listState.layoutInfo
         val viewportHeight = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset - if (controlsVisible) controlsHeightPx else 0).coerceAtLeast(1)
         val bandTop = viewportHeight * 0.20f
@@ -181,23 +185,41 @@ fun ReaderScreen(
         }
     }
 
-    // Scroll to active search match when user steps through matches
+    // Scroll to active search match when user steps through matches (slides window in paged huge-book mode)
     val activeMatch = uiState.searchMatches.getOrNull(uiState.activeMatchIdx)
-    LaunchedEffect(activeMatch?.segmentIndex) {
-        val target = activeMatch?.segmentIndex ?: return@LaunchedEffect
-        if (target in uiState.segments.indices) {
+    LaunchedEffect(activeMatch?.segmentIndex, uiState.segments.size) {
+        val matchGlobalSeg = activeMatch?.segmentIndex ?: return@LaunchedEffect
+        val target = uiState.segments.indexOfFirst { it.index == matchGlobalSeg }
+        if (target >= 0) {
             isProgrammaticScroll = true
             try {
                 listState.animateScrollToItem(target, scrollOffset = -180)
             } finally {
                 isProgrammaticScroll = false
             }
+        } else if (uiState.isPagedMode) {
+            viewModel.ensureUiWindowContains(matchGlobalSeg)
+        }
+    }
+
+    // Continuous sliding-window loading for huge books (> 4,000 segments)
+    LaunchedEffect(listState, uiState.isPagedMode, uiState.segments.size) {
+        if (!uiState.isPagedMode) return@LaunchedEffect
+        snapshotFlow {
+            val vis = listState.layoutInfo.visibleItemsInfo
+            val first = vis.firstOrNull()?.index ?: -1
+            val last = vis.lastOrNull()?.index ?: -1
+            first to last
+        }.distinctUntilChanged().collect { (first, last) ->
+            if (first >= 0 && last >= 0) {
+                viewModel.maybeExtendUiWindow(first, last)
+            }
         }
     }
 
     // Line-accurate auto-scrolling: only scrolls when active line exits [20%, 75%] band
-    LaunchedEffect(uiState.activeSegmentIndex, activeLineTopPx, settings.autoScrollEnabled, uiState.isAutoScrollSuspended) {
-        if (settings.autoScrollEnabled && !uiState.isAutoScrollSuspended && uiState.segments.isNotEmpty()) {
+    LaunchedEffect(activeListIndex, activeLineTopPx, settings.autoScrollEnabled, uiState.isAutoScrollSuspended) {
+        if (settings.autoScrollEnabled && !uiState.isAutoScrollSuspended && activeListIndex >= 0) {
             scrollActiveLineIntoComfortBand(force = false)
         }
     }
@@ -213,21 +235,7 @@ fun ReaderScreen(
             }
     }
 
-    val blocksById = remember(uiState.blocks) { uiState.blocks.associateBy { it.id } }
-    val imageBlocksAfterSegment = remember(uiState.blocks, uiState.segments) {
-        val map = mutableMapOf<String, MutableList<com.kokoro.reader.data.model.DocumentBlock>>()
-        var lastSpeakableBlockId = ""
-        for (b in uiState.blocks) {
-            if (b.type == BlockType.IMAGE || b.type == BlockType.FIGURE) {
-                map.getOrPut(lastSpeakableBlockId) { mutableListOf() }.add(b)
-            } else if (b.includeInSpeech && b.speakableText.isNotBlank()) {
-                lastSpeakableBlockId = b.id
-            }
-        }
-        map
-    }
-
-    val activeSegment = uiState.segments.getOrNull(uiState.activeSegmentIndex)
+    val activeSegment = if (activeListIndex >= 0) uiState.segments[activeListIndex] else null
     val activeParagraphIdx = activeSegment?.paragraphIndex ?: -1
     val canShowOriginal = uiState.document?.type == DocumentType.PDF
     val canShowWeb = !uiState.document?.sourceUrl.isNullOrBlank()
@@ -249,15 +257,15 @@ fun ReaderScreen(
     val activeCoordDocId by viewModel.activeCoordinatorDocId.collectAsState()
     val activeCoordTitle by viewModel.activeCoordinatorTitle.collectAsState()
 
-    val isCleanTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
-        it.index == uiState.activeSegmentIndex
+    val isCleanTargetOffScreen = activeListIndex >= 0 && listState.layoutInfo.visibleItemsInfo.none {
+        it.index == activeListIndex
     }
     val isTargetOffScreen = if (isOriginalMode) isOriginalPageOffScreen else isCleanTargetOffScreen
     val isTargetBelow = if (isOriginalMode) {
         isOriginalTargetBelow
     } else {
         val firstVis = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.index ?: 0
-        uiState.activeSegmentIndex >= firstVis
+        activeListIndex >= firstVis
     }
 
     Scaffold(
@@ -330,7 +338,7 @@ fun ReaderScreen(
                 }
                 PdfOriginalView(
                     pdfFilePath = uiState.document!!.filePath,
-                    activePageIndex = activeSegment?.pageIndex ?: 0,
+                    activePageIndex = activeSegment?.pageIndex ?: uiState.initialOriginalPageIndex,
                     activeRects = activeSegment?.rects ?: emptyList(),
                     highlightColorName = settings.highlightColor,
                     autoScrollEnabled = settings.autoScrollEnabled && !uiState.isAutoScrollSuspended,
@@ -381,10 +389,11 @@ fun ReaderScreen(
                         }
                 ) {
                     itemsIndexed(uiState.segments, key = { _, seg -> seg.id }) { index, segment ->
-                        val isActive = index == uiState.activeSegmentIndex
+                        val isActive = segment.index == uiState.activeSegmentIndex
                         val isParagraphActive = segment.paragraphIndex == activeParagraphIdx
-                        val block = segment.blockId?.let { blocksById[it] }
-                        val isCurrentMatch = activeMatch?.segmentIndex == index
+                        val blockType = segment.blockId?.let { uiState.blockTypesById[it] } ?: segment.blockType
+                        val headingLevel = segment.blockId?.let { uiState.headingLevelsById[it] } ?: 0
+                        val isCurrentMatch = activeMatch?.segmentIndex == segment.index
 
                         HighlightedSegment(
                             segment = segment,
@@ -396,10 +405,10 @@ fun ReaderScreen(
                             fontSizeSp = settings.fontSizeSp,
                             fontFamilyName = settings.fontFamily,
                             lineSpacingMultiplier = settings.lineSpacingMultiplier,
-                            blockType = block?.type ?: BlockType.PARAGRAPH,
-                            headingLevel = block?.headingLevel ?: 0,
+                            blockType = blockType,
+                            headingLevel = headingLevel,
                             onSurfaceTap = { controlsVisible = !controlsVisible },
-                            onWordLongPress = { wordIdx -> viewModel.playFromWord(index, wordIdx) },
+                            onWordLongPress = { wordIdx -> viewModel.playFromWord(segment.index, wordIdx) },
                             onActiveLineBounds = if (isActive) {
                                 { topPx, bottomPx ->
                                     activeLineTopPx = topPx
@@ -413,7 +422,7 @@ fun ReaderScreen(
                         // Render any inline images anchored to this block
                         val isLastSegOfBlock = uiState.segments.getOrNull(index + 1)?.blockId != segment.blockId
                         if (isLastSegOfBlock && segment.blockId != null) {
-                            val imgs = imageBlocksAfterSegment[segment.blockId]
+                            val imgs = uiState.imageBlocksAfterBlockId[segment.blockId]
                             imgs?.forEach { imgBlock ->
                                 InlineDocumentImageBlock(block = imgBlock)
                             }
@@ -717,9 +726,10 @@ fun ReaderScreen(
                         controlsHeightPx = coords.size.height
                     }
             ) {
-                val totalSegs = uiState.segments.size
+                val totalSegs = uiState.totalSegments.takeIf { it > 0 } ?: uiState.segments.size
                 val progress = if (totalSegs > 0) (uiState.activeSegmentIndex.toFloat() / totalSegs).coerceIn(0f, 1f) else 0f
-                val totalWords = uiState.document?.wordCount?.takeIf { it > 0 }
+                val totalWords = uiState.totalWords.takeIf { it > 0 }
+                    ?: uiState.document?.wordCount?.takeIf { it > 0 }
                     ?: uiState.segments.sumOf { it.wordCount }
 
                 AudioControlsBar(
@@ -746,7 +756,7 @@ fun ReaderScreen(
             }
 
             if (isPocketMode) {
-                val totalSegs = uiState.segments.size
+                val totalSegs = uiState.totalSegments.takeIf { it > 0 } ?: uiState.segments.size
                 val pct = if (totalSegs > 0) ((uiState.activeSegmentIndex.toFloat() / totalSegs) * 100).toInt().coerceIn(0, 100) else 0
                 com.kokoro.reader.ui.components.PocketModeOverlay(
                     documentTitle = uiState.document?.title ?: "Attention Reader",

@@ -47,7 +47,9 @@ import androidx.compose.ui.unit.dp
 import com.kokoro.reader.data.model.NormalizedRect
 import com.kokoro.reader.ui.theme.getHighlightColor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -110,7 +112,44 @@ fun PdfOriginalView(
         }
     }
 
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = activePageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+    )
+
+    // Pre-render immediate adjacent pages in the background after opening so scrolling feels instant
+    LaunchedEffect(activePageIndex, pageCount, rendererHolder.second) {
+        val activeRenderer = rendererHolder.second ?: return@LaunchedEffect
+        if (pageCount <= 1) return@LaunchedEffect
+        val adjacent = listOf(activePageIndex + 1, activePageIndex - 1)
+            .filter { it in 0 until pageCount && bitmapCache.get(it) == null }
+        if (adjacent.isEmpty()) return@LaunchedEffect
+        // Small head start so the active visible page acquires the renderer lock first
+        delay(80)
+        withContext(Dispatchers.IO) {
+            for (adjIdx in adjacent) {
+                if (!isActive) break
+                if (bitmapCache.get(adjIdx) != null) continue
+                val rendered = synchronized(activeRenderer) {
+                    if (!isActive) return@synchronized null
+                    try {
+                        val page = activeRenderer.openPage(adjIdx)
+                        val targetW = 1120
+                        val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceAtLeast(100)
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        page.close()
+                        bmp
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (rendered != null) {
+                    bitmapCache.put(adjIdx, rendered)
+                }
+            }
+        }
+    }
 
     // Scroll to active page & gently reveal target rect horizontally/vertically while preserving zoom
     LaunchedEffect(activePageIndex, autoScrollEnabled, returnSignal) {

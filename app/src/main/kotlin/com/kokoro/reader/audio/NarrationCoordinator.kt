@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.kokoro.reader.KokoroReaderApp
 import com.kokoro.reader.data.cache.AudioCacheManager
+import com.kokoro.reader.data.cache.ChunkBackedSegmentList
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.preferences.ReaderPreferences
@@ -406,7 +407,7 @@ class NarrationCoordinator internal constructor(
             PlaybackCommand.PrepareDocument(
                 documentId = documentId,
                 title = title,
-                documentSegments = documentSegments.toList(),
+                documentSegments = if (documentSegments is ChunkBackedSegmentList) documentSegments else documentSegments.toList(),
                 startIndex = startIndex,
                 voice = voice,
                 speed = speed,
@@ -433,7 +434,7 @@ class NarrationCoordinator internal constructor(
             PlaybackCommand.PrepareAndPlay(
                 documentId = documentId,
                 title = title,
-                documentSegments = documentSegments.toList(),
+                documentSegments = if (documentSegments is ChunkBackedSegmentList) documentSegments else documentSegments.toList(),
                 startIndex = startIndex,
                 voice = voice,
                 speed = speed,
@@ -547,8 +548,14 @@ class NarrationCoordinator internal constructor(
         val snap = segments
         if (snap.isEmpty()) return
         val curPara = snap.getOrNull(activeSegmentIndex)?.paragraphIndex ?: 0
-        val target = snap.firstOrNull { it.paragraphIndex > curPara }
-        seekToSegment(target?.index ?: snap.lastIndex)
+        val limit = minOf(snap.size, activeSegmentIndex + 128)
+        for (i in (activeSegmentIndex + 1) until limit) {
+            if (snap[i].paragraphIndex > curPara) {
+                seekToSegment(snap[i].index)
+                return
+            }
+        }
+        seekToSegment(minOf(snap.lastIndex, activeSegmentIndex + 1))
     }
 
     fun skipPreviousParagraph() {
@@ -556,13 +563,26 @@ class NarrationCoordinator internal constructor(
         if (snap.isEmpty()) return
         val curSeg = snap.getOrNull(activeSegmentIndex)
         val curPara = curSeg?.paragraphIndex ?: 0
-        val firstInCur = snap.firstOrNull { it.paragraphIndex == curPara }?.index ?: 0
+        val floor = maxOf(0, activeSegmentIndex - 128)
+        var firstInCur = activeSegmentIndex
+        for (i in activeSegmentIndex downTo floor) {
+            if (snap[i].paragraphIndex == curPara) firstInCur = i else break
+        }
         if (curSeg != null && curSeg.index > firstInCur) {
             seekToSegment(firstInCur)
-        } else {
-            val target = snap.firstOrNull { it.paragraphIndex == curPara - 1 }
-            seekToSegment(target?.index ?: 0)
+            return
         }
+        val prevParaEnd = firstInCur - 1
+        if (prevParaEnd < 0) {
+            seekToSegment(0)
+            return
+        }
+        val prevPara = snap[prevParaEnd].paragraphIndex
+        var firstInPrev = prevParaEnd
+        for (i in prevParaEnd downTo maxOf(0, prevParaEnd - 128)) {
+            if (snap[i].paragraphIndex == prevPara) firstInPrev = i else break
+        }
+        seekToSegment(firstInPrev)
     }
 
     // --- Serialized command actor handlers ---

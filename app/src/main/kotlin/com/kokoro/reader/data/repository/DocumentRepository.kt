@@ -4,7 +4,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.util.Log
+import com.kokoro.reader.BuildConfig
+import com.kokoro.reader.data.cache.DocumentIndexManifest
+import com.kokoro.reader.data.cache.DocumentMemoryCache
+import com.kokoro.reader.data.cache.ProcessedDocument
+import com.kokoro.reader.data.cache.ProcessedDocumentCache
 import com.kokoro.reader.data.db.AppDatabase
 import com.kokoro.reader.data.db.BookmarkEntity
 import com.kokoro.reader.data.db.DocumentEntity
@@ -16,11 +23,16 @@ import com.kokoro.reader.data.model.DocumentType
 import com.kokoro.reader.data.model.NormalizedRect
 import com.kokoro.reader.data.model.SourceAnchor
 import com.kokoro.reader.data.model.TextSegment
+import com.kokoro.reader.document.ChapterExtractor
+import com.kokoro.reader.document.DocumentSearchEngine
 import com.kokoro.reader.document.DocxExtractor
 import com.kokoro.reader.document.EpubExtractor
 import com.kokoro.reader.document.OcrProcessor
+import com.kokoro.reader.document.ParagraphRepairer
 import com.kokoro.reader.document.PdfExtractor
+import com.kokoro.reader.document.SearchMatch
 import com.kokoro.reader.document.TextSegmenter
+import com.kokoro.reader.util.SingleFlightExecutor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -48,10 +60,288 @@ class DocumentRepository(
     private val blocksDir = File(context.filesDir, "blocks").apply { mkdirs() }
     private val imagesDir = File(context.filesDir, "doc_images").apply { mkdirs() }
     private val coversDir = File(context.filesDir, "doc_covers").apply { mkdirs() }
+    companion object {
+        /** Documents above this segment count stay chunk-backed in RAM to prevent OOM on large books. */
+        const val FULL_LOAD_SEGMENT_THRESHOLD = 4000
+    }
+
     private val webSessionsDir = File(context.filesDir, "web_sessions").apply { mkdirs() }
     private val webTempDir = File(context.cacheDir, "web_temp").apply { mkdirs() }
+    private val processedCache = ProcessedDocumentCache(File(context.filesDir, "doc_index").apply { mkdirs() })
+    private val memoryCache = DocumentMemoryCache(maxBytes = 16L * 1024L * 1024L)
+    private val openSingleFlight = SingleFlightExecutor()
     private val webContinuationMutex = Mutex()
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
+
+    fun pinActiveDocument(documentId: String) = memoryCache.pin(documentId)
+    fun unpinDocument(documentId: String) = memoryCache.unpin(documentId)
+    fun trimMemoryCache() = memoryCache.trimUnpinned()
+
+    private fun openDiag(msg: String) {
+        if (BuildConfig.DEBUG) {
+            Log.d("OpenDiag", msg)
+        }
+    }
+
+    private fun contentRevisionFor(doc: DocumentItem): String =
+        "${doc.contentHash?.takeIf { it.isNotBlank() } ?: doc.id}_s${doc.totalSegments}_w${doc.wordCount}_b${doc.fileSizeBytes}"
+
+    private fun buildImageMap(blocks: List<DocumentBlock>): Map<String, List<DocumentBlock>> {
+        val map = mutableMapOf<String, MutableList<DocumentBlock>>()
+        var lastSpeakableBlockId = ""
+        for (b in blocks) {
+            if (b.type == BlockType.IMAGE || b.type == BlockType.FIGURE) {
+                map.getOrPut(lastSpeakableBlockId) { mutableListOf() }.add(b)
+            } else if (b.includeInSpeech && b.speakableText.isNotBlank()) {
+                lastSpeakableBlockId = b.id
+            }
+        }
+        return map
+    }
+
+    private fun indexDocumentEagerly(
+        doc: DocumentItem,
+        blocks: List<DocumentBlock>,
+        segments: List<TextSegment>
+    ) {
+        try {
+            val chapters = ChapterExtractor.extractChapters(blocks, segments)
+            val rev = contentRevisionFor(doc)
+            val imageMap = buildImageMap(blocks)
+            processedCache.writeFullIndex(doc.id, rev, blocks, segments, chapters)
+            processedCache.writeImageMap(doc.id, imageMap)
+            if (segments.size <= FULL_LOAD_SEGMENT_THRESHOLD) {
+                val fullDoc = ProcessedDocument(
+                    documentId = doc.id,
+                    contentRevision = rev,
+                    manifest = processedCache.readManifest(doc.id, rev) ?: return,
+                    segments = segments,
+                    imageBlocksAfterBlockId = imageMap,
+                    estimatedBytes = ProcessedDocumentCache.estimateBytes(segments),
+                    isWindowOnly = false,
+                    windowStartIndex = 0
+                )
+                memoryCache.put(fullDoc)
+            }
+        } catch (_: Exception) {
+            // Index persistence is a performance optimization; never block import on cache failure.
+        }
+    }
+
+    /** Fast manifest-only lookup for Original PDF page positioning (<1 ms typical). */
+    suspend fun readCachedManifest(doc: DocumentItem): DocumentIndexManifest? = withContext(Dispatchers.IO) {
+        val rev = contentRevisionFor(doc)
+        memoryCache.get(doc.id, rev)?.manifest ?: processedCache.readManifest(doc.id, rev)
+    }
+
+    /**
+     * Opens the document's priority window around [anchorSegment] with TRUE global totals,
+     * chapters, page mappings, and styling metadata. Never rebuilds unchanged documents.
+     */
+    suspend fun openDocumentPriorityWindow(
+        doc: DocumentItem,
+        anchorSegment: Int
+    ): ProcessedDocument = withContext(Dispatchers.IO) {
+        val t0 = SystemClock.elapsedRealtime()
+        val rev = contentRevisionFor(doc)
+
+        // 1. In-memory LRU hit (instant)
+        memoryCache.get(doc.id, rev)?.let { cached ->
+            openDiag("mem_hit id=${doc.id} segs=${cached.segments.size}/${cached.manifest.totalSegments} ms=${SystemClock.elapsedRealtime() - t0}")
+            return@withContext cached
+        }
+
+        // 2. Single-flight disk manifest + priority chunk window read
+        openSingleFlight.execute("open_win_${doc.id}_$rev") {
+            memoryCache.get(doc.id, rev)?.let { return@execute it }
+
+            val manifest = processedCache.readManifest(doc.id, rev)
+            if (manifest != null) {
+                val range = processedCache.computePriorityWindowRange(manifest, anchorSegment)
+                val isWindowOnly = range.first > 0 || range.last < manifest.totalSegments - 1
+                val segs = if (isWindowOnly) {
+                    processedCache.readSegmentRange(manifest, range.first, range.last)
+                } else {
+                    processedCache.readAllSegments(manifest)
+                }
+                if (segs != null && (segs.isNotEmpty() || manifest.totalSegments == 0)) {
+                    // NEVER parse the giant blocks/*.json file on open; use only the tiny optional images.bin sidecar!
+                    val imageMap = processedCache.readImageMap(doc.id)
+                    val result = ProcessedDocument(
+                        documentId = doc.id,
+                        contentRevision = rev,
+                        manifest = manifest,
+                        segments = segs,
+                        imageBlocksAfterBlockId = imageMap,
+                        estimatedBytes = ProcessedDocumentCache.estimateBytes(segs),
+                        isWindowOnly = isWindowOnly,
+                        windowStartIndex = if (segs.isEmpty()) 0 else segs.first().index
+                    )
+                    if (!isWindowOnly && manifest.totalSegments <= FULL_LOAD_SEGMENT_THRESHOLD) {
+                        memoryCache.put(result)
+                    }
+                    openDiag(
+                        "disk_hit id=${doc.id} win=${segs.size}/${manifest.totalSegments} " +
+                            "chunks=${if (isWindowOnly) "partial" else "all"} ms=${SystemClock.elapsedRealtime() - t0}"
+                    )
+                    return@execute result
+                }
+            }
+
+            // 3. Cache miss / corrupt / version mismatch: rebuild once safely
+            buildAndPersistFullDocument(doc, rev, t0)
+        }
+    }
+
+    /**
+     * Loads the complete indexed segment list (from memory cache or sequential binary chunks),
+     * guaranteed complete for NarrationCoordinator binding, full-document search, and page jumps.
+     */
+    suspend fun loadFullProcessedDocument(
+        doc: DocumentItem,
+        manifestHint: DocumentIndexManifest? = null
+    ): ProcessedDocument = withContext(Dispatchers.IO) {
+        val t0 = SystemClock.elapsedRealtime()
+        val rev = contentRevisionFor(doc)
+        memoryCache.get(doc.id, rev)?.takeIf { !it.isWindowOnly }?.let { return@withContext it }
+
+        openSingleFlight.execute("open_full_${doc.id}_$rev") {
+            memoryCache.get(doc.id, rev)?.takeIf { !it.isWindowOnly }?.let { return@execute it }
+
+            val manifest = manifestHint?.takeIf { it.contentRevision == rev }
+                ?: processedCache.readManifest(doc.id, rev)
+            if (manifest != null) {
+                val allSegs = processedCache.readAllSegments(manifest)
+                if (allSegs != null) {
+                    // Use only the tiny optional images.bin sidecar (avoids 25+ MB JSON parse OOM)
+                    val imageMap = processedCache.readImageMap(doc.id)
+                    val fullDoc = ProcessedDocument(
+                        documentId = doc.id,
+                        contentRevision = rev,
+                        manifest = manifest,
+                        segments = allSegs,
+                        imageBlocksAfterBlockId = imageMap,
+                        estimatedBytes = ProcessedDocumentCache.estimateBytes(allSegs),
+                        isWindowOnly = false,
+                        windowStartIndex = 0
+                    )
+                    if (manifest.totalSegments <= FULL_LOAD_SEGMENT_THRESHOLD) {
+                        memoryCache.put(fullDoc)
+                    }
+                    openDiag("full_bin id=${doc.id} segs=${allSegs.size} ms=${SystemClock.elapsedRealtime() - t0}")
+                    return@execute fullDoc
+                }
+            }
+
+            buildAndPersistFullDocument(doc, rev, t0)
+        }
+    }
+
+    /** Returns a bounded-memory chunk-backed List<TextSegment> for huge books. */
+    fun createPagedSegmentList(manifest: DocumentIndexManifest): List<TextSegment> =
+        processedCache.createPagedSegmentList(manifest, maxCachedChunks = 12)
+
+    /** Streams binary chunks 64 segments at a time during search so huge books never OOM. */
+    suspend fun searchIndexedDocument(
+        manifest: DocumentIndexManifest,
+        rawQuery: String,
+        maxMatches: Int = 250
+    ): List<SearchMatch> = withContext(Dispatchers.IO) {
+        val qLower = DocumentSearchEngine.normalizeQuery(rawQuery)
+        if (qLower.length < 2) return@withContext emptyList()
+        val matches = mutableListOf<SearchMatch>()
+        processedCache.forEachChunk(manifest) { chunk ->
+            for (seg in chunk) {
+                DocumentSearchEngine.appendMatchesForSegment(seg, qLower, matches, maxMatches)
+                if (matches.size >= maxMatches) return@forEachChunk false
+            }
+            true
+        }
+        matches
+    }
+
+    suspend fun loadSegmentRange(
+        manifest: DocumentIndexManifest,
+        startIdx: Int,
+        endIdxInclusive: Int
+    ): List<TextSegment>? = withContext(Dispatchers.IO) {
+        processedCache.readSegmentRange(manifest, startIdx, endIdxInclusive)
+    }
+
+    private suspend fun buildAndPersistFullDocument(
+        doc: DocumentItem,
+        rev: String,
+        t0: Long
+    ): ProcessedDocument {
+        val blocks = loadBlocksRaw(doc.id, doc)
+        val segments = if (blocks.isNotEmpty()) {
+            TextSegmenter.segmentBlocks(doc.id, blocks)
+        } else {
+            val textFile = File(textDir, "${doc.id}.txt")
+            if (textFile.exists()) TextSegmenter.segmentDocument(doc.id, textFile.readText(Charsets.UTF_8))
+            else emptyList()
+        }
+        val chapters = ChapterExtractor.extractChapters(blocks, segments)
+        val imageMap = buildImageMap(blocks)
+
+        val manifest = if (!processedCache.shouldSkipRebuild(doc.id, rev)) {
+            try {
+                processedCache.writeFullIndex(doc.id, rev, blocks, segments, chapters).also {
+                    processedCache.writeImageMap(doc.id, imageMap)
+                }
+            } catch (_: Exception) {
+                processedCache.markBuildFailed(doc.id, rev)
+                null
+            }
+        } else {
+            null
+        } ?: run {
+            val pageStarts = LinkedHashMap<Int, Int>()
+            var totalWords = 0
+            var maxPage = -1
+            for (s in segments) {
+                totalWords += s.wordCount
+                if (s.pageIndex >= 0 && !pageStarts.containsKey(s.pageIndex)) pageStarts[s.pageIndex] = s.index
+                if (s.pageIndex > maxPage) maxPage = s.pageIndex
+            }
+            val blockTypes = HashMap<String, BlockType>(blocks.size)
+            val headingLevels = HashMap<String, Int>()
+            for (b in blocks) {
+                blockTypes[b.id] = b.type
+                if (b.headingLevel > 0) headingLevels[b.id] = b.headingLevel
+            }
+            DocumentIndexManifest(
+                documentId = doc.id,
+                contentRevision = rev,
+                parserVersion = ProcessedDocumentCache.PARSER_VERSION,
+                segmentationVersion = ProcessedDocumentCache.SEGMENTATION_VERSION,
+                totalSegments = segments.size,
+                totalWords = totalWords,
+                pageCount = (maxPage + 1).coerceAtLeast(0),
+                chunkSize = ProcessedDocumentCache.DEFAULT_CHUNK_SIZE,
+                chunkCount = 0,
+                chapters = chapters,
+                pageStartSegments = pageStarts.entries.map { it.key to it.value },
+                blockTypesById = blockTypes,
+                headingLevelsById = headingLevels,
+                totalCharLength = segments.lastOrNull()?.endCharOffset ?: 0
+            )
+        }
+
+        val fullDoc = ProcessedDocument(
+            documentId = doc.id,
+            contentRevision = rev,
+            manifest = manifest,
+            segments = segments,
+            imageBlocksAfterBlockId = imageMap,
+            estimatedBytes = ProcessedDocumentCache.estimateBytes(segments),
+            isWindowOnly = false,
+            windowStartIndex = 0
+        )
+        memoryCache.put(fullDoc)
+        openDiag("rebuilt id=${doc.id} segs=${segments.size} ms=${SystemClock.elapsedRealtime() - t0}")
+        return fullDoc
+    }
 
     private val _documents = MutableStateFlow<List<DocumentItem>>(emptyList())
     val allDocumentsFlow: Flow<List<DocumentItem>> = _documents.asStateFlow()
@@ -108,6 +398,7 @@ class DocumentRepository(
                 )
             }
         saveBlocks(id, blocks)
+        File(blocksDir, "$id.v3").writeText("3")
 
         val segments = TextSegmenter.segmentBlocks(id, blocks)
         val totalWords = segments.sumOf { it.wordCount }
@@ -129,6 +420,7 @@ class DocumentRepository(
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+        indexDocumentEagerly(document, blocks, segments)
         refreshDocuments()
         document
     }
@@ -146,6 +438,7 @@ class DocumentRepository(
                 val textFile = File(textDir, "$docId.txt")
                 textFile.writeText(extracted, Charsets.UTF_8)
                 saveBlocks(docId, blocks)
+                File(blocksDir, "$docId.v3").writeText("3")
                 val segments = TextSegmenter.segmentBlocks(docId, blocks)
                 val contentHash = sha256(extracted.toByteArray(Charsets.UTF_8))
 
@@ -162,6 +455,7 @@ class DocumentRepository(
                     wordCount = segments.sumOf { it.wordCount }
                 )
                 database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
+                indexDocumentEagerly(doc, blocks, segments)
                 refreshDocuments()
                 Result.success(doc)
             } catch (e: Exception) {
@@ -295,6 +589,10 @@ class DocumentRepository(
             val textFile = File(textDir, "$docId.txt")
             textFile.writeText(extractedText, Charsets.UTF_8)
             saveBlocks(docId, blocks)
+            File(blocksDir, "$docId.v3").writeText("3")
+            if (type == DocumentType.PDF) {
+                File(blocksDir, "$docId.v4").writeText("4")
+            }
 
             val segments = TextSegmenter.segmentBlocks(docId, blocks)
             val totalWords = segments.sumOf { it.wordCount }
@@ -318,6 +616,7 @@ class DocumentRepository(
             )
 
             database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+            indexDocumentEagerly(document, blocks, segments)
             refreshDocuments()
             Result.success(document)
         } catch (e: Exception) {
@@ -326,10 +625,14 @@ class DocumentRepository(
     }
 
     suspend fun loadDocumentBlocks(documentId: String): List<DocumentBlock> = withContext(Dispatchers.IO) {
+        val doc = getDocumentById(documentId)
+        loadBlocksRaw(documentId, doc)
+    }
+
+    private suspend fun loadBlocksRaw(documentId: String, doc: DocumentItem?): List<DocumentBlock> {
         val blocksFile = File(blocksDir, "$documentId.json")
         val v3Marker = File(blocksDir, "$documentId.v3")
         val v4Marker = File(blocksDir, "$documentId.v4")
-        val doc = getDocumentById(documentId)
         val isCacheFresh = if (doc?.type == DocumentType.PDF) {
             blocksFile.exists() && v4Marker.exists()
         } else {
@@ -337,7 +640,7 @@ class DocumentRepository(
         }
         if (isCacheFresh) {
             try {
-                return@withContext parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
+                return parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
             } catch (_: Exception) {}
         }
 
@@ -351,7 +654,7 @@ class DocumentRepository(
                         saveBlocks(documentId, extracted.blocks)
                         v3Marker.writeText("3")
                         v4Marker.writeText("4")
-                        return@withContext extracted.blocks
+                        return extracted.blocks
                     }
                 } catch (_: Exception) {}
             }
@@ -360,15 +663,15 @@ class DocumentRepository(
         if (blocksFile.exists()) {
             try {
                 val raw = parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
-                val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(raw)
+                val repaired = ParagraphRepairer.repairBlocks(raw)
                 saveBlocks(documentId, repaired)
                 v3Marker.writeText("3")
-                return@withContext repaired
+                return repaired
             } catch (_: Exception) {}
         }
         // Legacy fallback for documents imported before structured blocks were persisted
         val textFile = File(textDir, "$documentId.txt")
-        if (!textFile.exists()) return@withContext emptyList()
+        if (!textFile.exists()) return emptyList()
         val text = textFile.readText(Charsets.UTF_8)
         val legacyBlocks = text.split(Regex("""\r?\n\s*\r?\n"""))
             .map { it.trim() }
@@ -384,22 +687,20 @@ class DocumentRepository(
                     anchor = SourceAnchor()
                 )
             }
-        val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(legacyBlocks)
+        val repaired = ParagraphRepairer.repairBlocks(legacyBlocks)
         saveBlocks(documentId, repaired)
         v3Marker.writeText("3")
-        repaired
+        return repaired
     }
 
     suspend fun loadDocumentSegments(documentId: String): List<TextSegment> = withContext(Dispatchers.IO) {
-        val blocks = loadDocumentBlocks(documentId)
-        if (blocks.isNotEmpty()) {
-            val segs = TextSegmenter.segmentBlocks(documentId, blocks)
-            if (segs.isNotEmpty()) return@withContext segs
+        val doc = getDocumentById(documentId)
+        if (doc != null) {
+            return@withContext loadFullProcessedDocument(doc).segments
         }
         val textFile = File(textDir, "$documentId.txt")
         if (!textFile.exists()) return@withContext emptyList()
-        val text = textFile.readText(Charsets.UTF_8)
-        TextSegmenter.segmentDocument(documentId, text)
+        TextSegmenter.segmentDocument(documentId, textFile.readText(Charsets.UTF_8))
     }
 
     suspend fun updateReadingProgress(documentId: String, segmentIndex: Int, wordIndex: Int, totalSegments: Int) = withContext(Dispatchers.IO) {
@@ -474,6 +775,7 @@ class DocumentRepository(
         )
 
         database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+        indexDocumentEagerly(document, article.blocks, segments)
         refreshDocuments()
 
         // Fetch and persist representative cover asynchronously so text import never blocks or fails
@@ -535,6 +837,7 @@ class DocumentRepository(
             textFile.writeText(res.plainText, Charsets.UTF_8)
             saveBlocks(docId, res.blocks)
             File(blocksDir, "$docId.v3").writeText("3")
+            File(blocksDir, "$docId.v4").writeText("4")
 
             val segments = TextSegmenter.segmentBlocks(docId, res.blocks)
             val cleanTitle = suggestedName.substringBeforeLast('.').replace('_', ' ').ifBlank { "Imported PDF" }
@@ -556,6 +859,7 @@ class DocumentRepository(
                 isAcademicPaper = sourceUrl?.let { com.kokoro.reader.web.WebUrlSafety.resolveArxivInfo(it) != null } ?: false
             )
             database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
+            indexDocumentEagerly(doc, res.blocks, segments)
             refreshDocuments()
             Result.success(doc)
         } catch (e: Exception) {
@@ -566,6 +870,7 @@ class DocumentRepository(
 
     data class ContinuationAppendResult(
         val updatedDocument: DocumentItem,
+        val processedDocument: ProcessedDocument,
         val allBlocks: List<DocumentBlock>,
         val allSegments: List<TextSegment>,
         val newSectionStartSegmentIndex: Int
@@ -648,21 +953,100 @@ class DocumentRepository(
             saveBlocks(document.id, allBlocks)
             File(blocksDir, "${document.id}.v3").writeText("3")
 
-            val allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
-            val targetSectionId = when (val rel = com.kokoro.reader.web.WebReadingSessionManager.classifyRelation(existingSections, article)) {
-                is com.kokoro.reader.web.ContinuationDecision.Duplicate -> rel.existingSection.sectionId
+            val relation = com.kokoro.reader.web.WebReadingSessionManager.classifyRelation(existingSections, article)
+            val targetSectionId = when (relation) {
+                is com.kokoro.reader.web.ContinuationDecision.Duplicate -> relation.existingSection.sectionId
                 else -> updatedSections.lastOrNull()?.sectionId ?: ""
             }
-            val startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(targetSectionId) == true }.coerceAtLeast(0)
-            val totalWords = allSegments.sumOf { it.wordCount }
-            val updatedDoc = document.copy(
-                totalSegments = allSegments.size,
-                wordCount = totalWords,
-                lastOpenedAt = System.currentTimeMillis()
+
+            // Incremental continuation: preserve earlier chunks/segment IDs/audio cache keys when possible
+            val oldRev = contentRevisionFor(document)
+            val existingManifest = processedCache.readManifest(document.id, oldRev)
+            val isAppend = relation !is com.kokoro.reader.web.ContinuationDecision.Duplicate &&
+                updatedSections.size == existingSections.size + 1 &&
+                existingManifest != null
+
+            val allSegments: List<TextSegment>
+            val updatedManifest: DocumentIndexManifest
+            val updatedDoc: DocumentItem
+            val startSeg: Int
+
+            if (isAppend) {
+                val priorSegments = processedCache.readAllSegments(existingManifest)
+                val newSection = updatedSections.last()
+                if (priorSegments != null) {
+                    val startParaIdx = (priorSegments.lastOrNull()?.paragraphIndex ?: -1) + 1
+                    val appendedSegments = TextSegmenter.segmentBlocks(
+                        documentId = document.id,
+                        blocks = newSection.blocks,
+                        startSegmentIndex = existingManifest.totalSegments,
+                        startParagraphIndex = startParaIdx,
+                        startCharOffset = existingManifest.totalCharLength + 2
+                    )
+                    val newChapters = ChapterExtractor.extractChapters(newSection.blocks, appendedSegments, minChapters = 1)
+                        .takeIf { existingManifest.chapters.size + it.size >= 2 } ?: emptyList()
+                    val addedWords = appendedSegments.sumOf { it.wordCount }
+                    allSegments = priorSegments + appendedSegments
+                    updatedDoc = document.copy(
+                        totalSegments = allSegments.size,
+                        wordCount = existingManifest.totalWords + addedWords,
+                        lastOpenedAt = System.currentTimeMillis()
+                    )
+                    val newRev = contentRevisionFor(updatedDoc)
+                    updatedManifest = processedCache.appendSegmentsIncremental(
+                        existing = existingManifest,
+                        newBlocks = newSection.blocks,
+                        appendedSegments = appendedSegments,
+                        appendedChapters = newChapters,
+                        newContentRevision = newRev
+                    )
+                    startSeg = appendedSegments.firstOrNull()?.index ?: existingManifest.totalSegments.coerceAtLeast(0)
+                } else {
+                    allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
+                    updatedDoc = document.copy(
+                        totalSegments = allSegments.size,
+                        wordCount = allSegments.sumOf { it.wordCount },
+                        lastOpenedAt = System.currentTimeMillis()
+                    )
+                    val newRev = contentRevisionFor(updatedDoc)
+                    updatedManifest = processedCache.writeFullIndex(
+                        document.id, newRev, allBlocks, allSegments,
+                        ChapterExtractor.extractChapters(allBlocks, allSegments)
+                    )
+                    startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(targetSectionId) == true }.coerceAtLeast(0)
+                }
+            } else {
+                allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
+                updatedDoc = document.copy(
+                    totalSegments = allSegments.size,
+                    wordCount = allSegments.sumOf { it.wordCount },
+                    lastOpenedAt = System.currentTimeMillis()
+                )
+                val newRev = contentRevisionFor(updatedDoc)
+                updatedManifest = processedCache.writeFullIndex(
+                    document.id, newRev, allBlocks, allSegments,
+                    ChapterExtractor.extractChapters(allBlocks, allSegments)
+                )
+                startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(targetSectionId) == true }.coerceAtLeast(0)
+            }
+
+            val finalImageMap = buildImageMap(allBlocks)
+            try { processedCache.writeImageMap(updatedDoc.id, finalImageMap) } catch (_: Exception) {}
+            val finalProcessed = ProcessedDocument(
+                documentId = updatedDoc.id,
+                contentRevision = updatedManifest.contentRevision,
+                manifest = updatedManifest,
+                segments = allSegments,
+                imageBlocksAfterBlockId = finalImageMap,
+                estimatedBytes = ProcessedDocumentCache.estimateBytes(allSegments),
+                isWindowOnly = false,
+                windowStartIndex = 0
             )
+            memoryCache.remove(document.id)
+            memoryCache.put(finalProcessed)
             database.documentDao().insertDocument(DocumentEntity.fromDomain(updatedDoc))
             refreshDocuments()
-            ContinuationAppendResult(updatedDoc, allBlocks, allSegments, startSeg)
+            ContinuationAppendResult(updatedDoc, finalProcessed, allBlocks, allSegments, startSeg)
         }
     }
 
@@ -677,6 +1061,8 @@ class DocumentRepository(
             File(imagesDir, documentId).deleteRecursively()
             File(coversDir, "$documentId.jpg").delete()
             File(webSessionsDir, "$documentId.json").delete()
+            processedCache.delete(documentId)
+            memoryCache.remove(documentId)
             database.cachedAudioDao().deleteByDocumentId(documentId)
             database.bookmarkDao().deleteAllBookmarksForDocument(documentId)
             database.documentDao().deleteDocumentById(documentId)

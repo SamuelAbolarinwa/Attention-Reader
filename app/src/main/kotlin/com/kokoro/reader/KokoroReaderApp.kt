@@ -77,6 +77,13 @@ class KokoroReaderApp : Application() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            documentRepository.trimMemoryCache()
+        }
+    }
+
     /**
      * Ensures the Kokoro TTS engine is initialized using the first available installed model.
      * Can be invoked from ViewModels, background synthesis queue, or immediately after a model download.

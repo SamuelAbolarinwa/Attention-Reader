@@ -79,9 +79,11 @@ import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.DocumentType
 import com.kokoro.reader.ui.components.AudioControlsBar
 import com.kokoro.reader.ui.components.HighlightedSegment
+import com.kokoro.reader.ui.components.InAppWebView
 import com.kokoro.reader.ui.components.InlineDocumentImageBlock
 import com.kokoro.reader.ui.components.PdfOriginalView
 import com.kokoro.reader.ui.components.VoiceSelectorSheet
+import com.kokoro.reader.ui.components.WebViewSessionHolder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -93,6 +95,7 @@ fun ReaderScreen(
     onNavigateBack: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToDiagnostics: () -> Unit,
+    onOpenDocument: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -227,11 +230,24 @@ fun ReaderScreen(
     val activeSegment = uiState.segments.getOrNull(uiState.activeSegmentIndex)
     val activeParagraphIdx = activeSegment?.paragraphIndex ?: -1
     val canShowOriginal = uiState.document?.type == DocumentType.PDF
+    val canShowWeb = !uiState.document?.sourceUrl.isNullOrBlank()
     val isOriginalMode = canShowOriginal && settings.readerViewMode == "ORIGINAL"
+    var isWebMode by remember(uiState.document?.id) { mutableStateOf(false) }
+    val activeWebUrl = uiState.document?.sourceUrl
+    val webHolder = remember(uiState.document?.id, activeWebUrl) {
+        if (activeWebUrl.isNullOrBlank()) null else WebViewSessionHolder(activeWebUrl)
+    }
+    androidx.compose.runtime.DisposableEffect(webHolder) {
+        onDispose {
+            webHolder?.destroy()
+        }
+    }
     var originalReturnSignal by remember { mutableStateOf(0) }
     var isOriginalPageOffScreen by remember { mutableStateOf(false) }
     var isOriginalTargetBelow by remember { mutableStateOf(true) }
     var topToolbarHeightPx by remember { mutableStateOf(0) }
+    val activeCoordDocId by viewModel.activeCoordinatorDocId.collectAsState()
+    val activeCoordTitle by viewModel.activeCoordinatorTitle.collectAsState()
 
     val isCleanTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
         it.index == uiState.activeSegmentIndex
@@ -257,8 +273,45 @@ fun ReaderScreen(
                 .navigationBarsPadding()
                 .clipToBounds()
         ) {
-            // 1. Document Reading Surface (Original PDF strictly bounded between toolbar & controls)
-            if (isOriginalMode && uiState.document != null) {
+            // 1. Document Reading Surface (In-app WebView, Original PDF, or Clean Reflow)
+            if (isWebMode && webHolder != null) {
+                val topInsetDp = with(density) {
+                    if (controlsVisible && topToolbarHeightPx > 0) topToolbarHeightPx.toDp()
+                    else if (controlsVisible) 56.dp
+                    else 0.dp
+                }
+                val bottomInsetDp = with(density) {
+                    if (controlsVisible && controlsHeightPx > 0) controlsHeightPx.toDp()
+                    else if (controlsVisible) 168.dp
+                    else 0.dp
+                }
+                val isNarratingDifferentPage = activeCoordDocId.isNotBlank() &&
+                    (activeCoordDocId != uiState.document?.id ||
+                        (webHolder.lastUrl.isNotBlank() &&
+                            !uiState.document?.sourceUrl.isNullOrBlank() &&
+                            com.kokoro.reader.web.WebUrlSafety.stripTrackingParameters(webHolder.lastUrl) !=
+                            com.kokoro.reader.web.WebUrlSafety.stripTrackingParameters(uiState.document!!.sourceUrl!!)))
+                InAppWebView(
+                    holder = webHolder,
+                    isNarratingDifferentPage = isNarratingDifferentPage && playbackState is AudioPlaybackState.Playing,
+                    narratingTitle = activeCoordTitle.ifBlank { uiState.document?.title.orEmpty() },
+                    onUrlChanged = { newUrl -> viewModel.onWebPageNavigated(newUrl) },
+                    onReadAloudCurrentPage = { url, htmlSnap, relNext, relPrev ->
+                        viewModel.readAloudFromWebPage(
+                            currentUrl = url,
+                            renderedHtmlSnapshot = htmlSnap,
+                            relNextHint = relNext,
+                            relPrevHint = relPrev,
+                            onOpenNewDocument = onOpenDocument
+                        )
+                    },
+                    onSwitchToClean = { isWebMode = false },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = topInsetDp, bottom = bottomInsetDp)
+                        .clipToBounds()
+                )
+            } else if (isOriginalMode && uiState.document != null) {
                 val topInsetDp = with(density) {
                     if (controlsVisible && topToolbarHeightPx > 0) topToolbarHeightPx.toDp()
                     else if (controlsVisible) 56.dp
@@ -479,12 +532,22 @@ fun ReaderScreen(
                                             expanded = showTopOverflow,
                                             onDismissRequest = { showTopOverflow = false }
                                         ) {
-                                            if (!uiState.document?.sourceUrl.isNullOrBlank()) {
+                                            if (canShowWeb) {
                                                 DropdownMenuItem(
-                                                    text = { Text("Open original webpage") },
+                                                    text = { Text(if (isWebMode) "Switch to Clean view" else "Switch to Web view") },
                                                     onClick = {
                                                         showTopOverflow = false
-                                                        val url = uiState.document?.sourceUrl ?: return@DropdownMenuItem
+                                                        isWebMode = !isWebMode
+                                                    }
+                                                )
+                                            }
+                                            if (!uiState.document?.sourceUrl.isNullOrBlank()) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Open in external browser") },
+                                                    onClick = {
+                                                        showTopOverflow = false
+                                                        val url = webHolder?.lastUrl?.takeIf { it.isNotBlank() }
+                                                            ?: uiState.document?.sourceUrl ?: return@DropdownMenuItem
                                                         runCatching {
                                                             context.startActivity(
                                                                 android.content.Intent(
@@ -573,7 +636,7 @@ fun ReaderScreen(
                 (if (controlsHeightPx > 0) controlsHeightPx.toDp() else 168.dp) + 12.dp
             }
             AnimatedVisibility(
-                visible = controlsVisible && uiState.isAutoScrollSuspended && isTargetOffScreen,
+                visible = !isWebMode && controlsVisible && uiState.isAutoScrollSuspended && isTargetOffScreen,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
@@ -743,6 +806,67 @@ fun ReaderScreen(
                 }
             }
         )
+    }
+
+    when (val prompt = uiState.webReadAloudPrompt) {
+        is WebReadAloudPrompt.None -> Unit
+        is WebReadAloudPrompt.Loading -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissWebReadAloudPrompt() },
+                title = { Text("Extracting webpage") },
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.padding(start = 12.dp))
+                        Text("Preparing current article for narration…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                },
+                confirmButton = {}
+            )
+        }
+        is WebReadAloudPrompt.AmbiguousContinuation -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissWebReadAloudPrompt() },
+                title = { Text("Add page to current article?") },
+                text = {
+                    Text(
+                        text = "\"${prompt.article.title}\" could be a continuation of this article or a separate document.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.confirmContinueCurrentArticle(prompt.article) {
+                            isWebMode = false
+                        }
+                    }) {
+                        Text("Continue current")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        viewModel.confirmSaveAsNewWebDocument(prompt.article, onOpenDocument)
+                    }) {
+                        Text("Save as new")
+                    }
+                }
+            )
+        }
+        is WebReadAloudPrompt.Error -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissWebReadAloudPrompt() },
+                title = { Text("Could not read page") },
+                text = { Text(prompt.message, style = MaterialTheme.typography.bodyMedium) },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.dismissWebReadAloudPrompt() }) {
+                        Text("OK")
+                    }
+                }
+            )
+        }
     }
 
     if (showVoiceSheet) {

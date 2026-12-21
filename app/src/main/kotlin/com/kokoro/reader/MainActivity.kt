@@ -266,7 +266,11 @@ fun KokoroAppNavHost(
                     viewModel = readerViewModel,
                     onNavigateBack = { currentScreen = Screen.Library },
                     onNavigateToSettings = { currentScreen = Screen.Settings },
-                    onNavigateToDiagnostics = { currentScreen = Screen.Diagnostics }
+                    onNavigateToDiagnostics = { currentScreen = Screen.Diagnostics },
+                    onOpenDocument = { newId ->
+                        activeDocumentId = newId
+                        currentScreen = Screen.Reader(newId)
+                    }
                 )
             }
             is Screen.TextInput -> {

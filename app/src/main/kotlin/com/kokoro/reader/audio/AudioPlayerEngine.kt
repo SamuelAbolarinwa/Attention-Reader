@@ -22,7 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class AudioPlayerEngine(private val context: Context) {
+class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
 
     companion object {
         private const val TAG = "AudioPlayerEngine"
@@ -55,10 +55,12 @@ class AudioPlayerEngine(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     var onSegmentCompleted: (() -> Unit)? = null
-    var onAudioFocusPaused: (() -> Unit)? = null
+    override var onAudioFocusPaused: (() -> Unit)? = null
 
     @Volatile
     private var streamTrack: AudioTrack? = null
+    @Volatile
+    private var streamSessionId: Long = -1L
     private val streamLock = Any()
 
     private var isNoisyReceiverRegistered = false
@@ -419,20 +421,33 @@ class AudioPlayerEngine(private val context: Context) {
                 onAudioFocusPaused?.invoke()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                audioTrack?.setVolume(0.3f)
-                streamTrack?.setVolume(0.3f)
+                runCatching { audioTrack?.setVolume(0.3f) }
+                synchronized(streamLock) {
+                    runCatching { streamTrack?.setVolume(0.3f) }
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                audioTrack?.setVolume(1.0f)
-                streamTrack?.setVolume(1.0f)
+                runCatching { audioTrack?.setVolume(1.0f) }
+                synchronized(streamLock) {
+                    runCatching { streamTrack?.setVolume(1.0f) }
+                }
             }
         }
     }
 
     /**
-     * Starts a continuous MODE_STREAM AudioTrack for genuine zero-gap Phonon streaming.
+     * Safely tears down a single AudioTrack instance so release() ALWAYS runs even
+     * if pause(), flush(), or stop() throws IllegalStateException or DeadObjectException.
      */
-    fun startStreamingSession(speed: Float = playbackSpeed): Boolean {
+    private fun safeReleaseTrack(track: AudioTrack?) {
+        if (track == null) return
+        try { track.pause() } catch (_: Throwable) {}
+        try { track.flush() } catch (_: Throwable) {}
+        try { track.stop() } catch (_: Throwable) {}
+        try { track.release() } catch (_: Throwable) {}
+    }
+
+    override fun startStreamingSession(sessionId: Long, speed: Float, pitchSemitones: Float): Boolean {
         if (!requestAudioFocus()) {
             _playbackState.value = AudioPlaybackState.Error("Could not gain audio focus.")
             return false
@@ -440,19 +455,27 @@ class AudioPlayerEngine(private val context: Context) {
 
         stopCurrentTrack()
         clearPreparedTrack()
-        stopStream()
-        resetStreamClock()
 
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
+        playbackPitchRatio = com.kokoro.reader.data.preferences.ReaderPreferences.semitonesToPitchRatio(pitchSemitones)
 
+        val oldTrack: AudioTrack?
         synchronized(streamLock) {
+            oldTrack = streamTrack
+            streamTrack = null
+            streamSessionId = -1L
+        }
+        safeReleaseTrack(oldTrack)
+        resetStreamClock()
+
+        return synchronized(streamLock) {
+            var created: AudioTrack? = null
             try {
                 val minBuf = AudioTrack.getMinBufferSize(
                     SAMPLE_RATE,
                     android.media.AudioFormat.CHANNEL_OUT_MONO,
                     android.media.AudioFormat.ENCODING_PCM_FLOAT
                 )
-                // ~1.5 seconds float buffer for smooth hardware output
                 val bufferSize = maxOf(minBuf, SAMPLE_RATE * 4 * 3 / 2)
 
                 val audioAttributes = AudioAttributes.Builder()
@@ -466,41 +489,77 @@ class AudioPlayerEngine(private val context: Context) {
                     .setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
                     .build()
 
-                val track = AudioTrack.Builder()
+                created = AudioTrack.Builder()
                     .setAudioAttributes(audioAttributes)
                     .setAudioFormat(audioFormat)
                     .setBufferSizeInBytes(bufferSize)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
-                track.setVolume(1.0f)
-                track.play()
-                if (playbackSpeed != 1.0f) {
-                    applySpeedToTrack(track, playbackSpeed)
+                if (created.state != AudioTrack.STATE_INITIALIZED) {
+                    Log.e(TAG, "AudioTrack failed to initialize (state=${created.state})")
+                    safeReleaseTrack(created)
+                    return@synchronized false
                 }
-                streamTrack = track
-                Log.i(TAG, "Started MODE_STREAM AudioTrack (24kHz float mono, buffer=$bufferSize bytes, speed=${playbackSpeed}x)")
-                return true
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start streaming AudioTrack: ${e.message}", e)
-                return false
+
+                created.setVolume(1.0f)
+                created.play()
+                if (playbackSpeed != 1.0f || playbackPitchRatio != 1.0f) {
+                    applySpeedToTrack(created, playbackSpeed)
+                }
+                streamTrack = created
+                streamSessionId = sessionId
+                Log.i(TAG, "Started MODE_STREAM AudioTrack for session=$sessionId (24kHz float mono, buffer=$bufferSize, speed=${playbackSpeed}x)")
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to start streaming AudioTrack for session=$sessionId: ${e.message}", e)
+                safeReleaseTrack(created)
+                streamTrack = null
+                streamSessionId = -1L
+                false
             }
         }
     }
 
-    fun writeStreamFloatPcm(samples: FloatArray): Int {
-        val track = streamTrack ?: return -1
+    /** Backwards-compatible overload for callers without explicit session token. */
+    fun startStreamingSession(speed: Float = playbackSpeed): Boolean =
+        startStreamingSession(sessionId = 0L, speed = speed, pitchSemitones = 0f)
+
+    override fun writeStreamFloatPcm(sessionId: Long, samples: FloatArray): Int {
         if (samples.isEmpty()) return 0
+        val track = synchronized(streamLock) {
+            if (streamSessionId != sessionId) return AudioOutputPort.ERR_STALE_SESSION
+            streamTrack ?: return AudioOutputPort.ERR_OUTPUT_DEAD
+        }
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            return AudioOutputPort.ERR_OUTPUT_DEAD
+        }
         return try {
-            track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+            val res = track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+            if (res == AudioTrack.ERROR_DEAD_OBJECT || res == AudioTrack.ERROR_INVALID_OPERATION) {
+                AudioOutputPort.ERR_OUTPUT_DEAD
+            } else {
+                res
+            }
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "writeStreamFloatPcm illegal state for session=$sessionId: ${e.message}")
+            AudioOutputPort.ERR_OUTPUT_DEAD
         } catch (e: Exception) {
-            Log.w(TAG, "writeStreamFloatPcm error: ${e.message}")
-            -1
+            Log.w(TAG, "writeStreamFloatPcm error for session=$sessionId: ${e.message}")
+            AudioOutputPort.ERR_OUTPUT_DEAD
         }
     }
 
-    fun getStreamUnderrunCount(): Int {
-        val track = streamTrack ?: return 0
+    fun writeStreamFloatPcm(samples: FloatArray): Int {
+        val sid = synchronized(streamLock) { streamSessionId }
+        return writeStreamFloatPcm(sid, samples)
+    }
+
+    override fun getStreamUnderrunCount(sessionId: Long): Int {
+        val track = synchronized(streamLock) {
+            if (streamSessionId != sessionId) return 0
+            streamTrack ?: return 0
+        }
         return try {
             track.underrunCount
         } catch (_: Exception) {
@@ -508,16 +567,23 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
+    fun getStreamUnderrunCount(): Int = getStreamUnderrunCount(synchronized(streamLock) { streamSessionId })
+
     private val streamTimestamp = android.media.AudioTimestamp()
+    @Volatile
     private var lastPresentedStreamFrame = 0L
 
     fun resetStreamClock() {
         lastPresentedStreamFrame = 0L
     }
 
-    fun getStreamPlaybackHeadFrames(): Long {
-        val track = streamTrack ?: return lastPresentedStreamFrame
+    override fun getStreamPlaybackHeadFrames(sessionId: Long): Long {
+        val track = synchronized(streamLock) {
+            if (streamSessionId != sessionId) return lastPresentedStreamFrame
+            streamTrack ?: return lastPresentedStreamFrame
+        }
         return try {
+            if (track.state != AudioTrack.STATE_INITIALIZED) return lastPresentedStreamFrame
             val rawHead = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
             if (track.getTimestamp(streamTimestamp) && streamTimestamp.framePosition >= 0L) {
                 val presented = streamTimestamp.framePosition
@@ -533,11 +599,13 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
+    fun getStreamPlaybackHeadFrames(): Long = getStreamPlaybackHeadFrames(synchronized(streamLock) { streamSessionId })
+
     fun pauseStream() {
         synchronized(streamLock) {
             try {
                 streamTrack?.let {
-                    if (it.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    if (it.state == AudioTrack.STATE_INITIALIZED && it.playState == AudioTrack.PLAYSTATE_PLAYING) {
                         it.pause()
                     }
                 }
@@ -552,7 +620,7 @@ class AudioPlayerEngine(private val context: Context) {
         synchronized(streamLock) {
             try {
                 streamTrack?.let {
-                    if (it.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                    if (it.state == AudioTrack.STATE_INITIALIZED && it.playState == AudioTrack.PLAYSTATE_PAUSED) {
                         it.play()
                         return true
                     }
@@ -564,24 +632,37 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
-    fun setStreamSpeed(speed: Float) {
+    override fun setStreamSpeed(sessionId: Long, speed: Float) {
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
         setSpeedInternal(playbackSpeed)
         synchronized(streamLock) {
-            streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
+            if (sessionId == streamSessionId) {
+                streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
+            }
+        }
+    }
+
+    fun setStreamSpeed(speed: Float) {
+        setStreamSpeed(synchronized(streamLock) { streamSessionId }, speed)
+    }
+
+    override fun setStreamPitchSemitones(sessionId: Long, semitones: Float) {
+        playbackPitchRatio = com.kokoro.reader.data.preferences.ReaderPreferences.semitonesToPitchRatio(semitones)
+        setSpeedInternal(playbackSpeed)
+        synchronized(streamLock) {
+            if (sessionId == streamSessionId) {
+                streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
+            }
         }
     }
 
     fun setStreamPitchSemitones(semitones: Float) {
-        playbackPitchRatio = com.kokoro.reader.data.preferences.ReaderPreferences.semitonesToPitchRatio(semitones)
-        setSpeedInternal(playbackSpeed)
-        synchronized(streamLock) {
-            streamTrack?.let { applySpeedToTrack(it, playbackSpeed) }
-        }
+        setStreamPitchSemitones(synchronized(streamLock) { streamSessionId }, semitones)
     }
 
     private fun applySpeedToTrack(track: AudioTrack, speed: Float) {
         try {
+            if (track.state != AudioTrack.STATE_INITIALIZED) return
             val params = PlaybackParams()
             params.speed = speed
             params.pitch = playbackPitchRatio
@@ -591,18 +672,25 @@ class AudioPlayerEngine(private val context: Context) {
         }
     }
 
-    fun stopStream() {
+    override fun stopStream(sessionId: Long?) {
+        val toRelease: AudioTrack?
         synchronized(streamLock) {
-            try {
-                streamTrack?.let {
-                    it.pause()
-                    it.flush()
-                    it.stop()
-                    it.release()
-                }
-            } catch (_: Exception) {}
+            if (sessionId != null && streamSessionId != sessionId) {
+                // Stale session attempted to stop a newer session's AudioTrack -> ignore safely
+                return
+            }
+            toRelease = streamTrack
             streamTrack = null
+            streamSessionId = -1L
         }
+        safeReleaseTrack(toRelease)
+    }
+
+    fun stopStream() = stopStream(null)
+
+    override fun stopAll() {
+        stop()
+        stopStream(null)
     }
 
     fun release() {

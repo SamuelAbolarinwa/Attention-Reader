@@ -46,6 +46,7 @@ class DocumentRepository(
     private val blocksDir = File(context.filesDir, "blocks").apply { mkdirs() }
     private val imagesDir = File(context.filesDir, "doc_images").apply { mkdirs() }
     private val coversDir = File(context.filesDir, "doc_covers").apply { mkdirs() }
+    private val webSessionsDir = File(context.filesDir, "web_sessions").apply { mkdirs() }
     private val webTempDir = File(context.cacheDir, "web_temp").apply { mkdirs() }
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
@@ -560,6 +561,100 @@ class DocumentRepository(
         }
     }
 
+    data class ContinuationAppendResult(
+        val updatedDocument: DocumentItem,
+        val allBlocks: List<DocumentBlock>,
+        val allSegments: List<TextSegment>,
+        val newSectionStartSegmentIndex: Int
+    )
+
+    suspend fun loadWebSections(
+        documentId: String,
+        fallbackUrl: String?,
+        fallbackTitle: String
+    ): List<com.kokoro.reader.web.WebPageSection> = withContext(Dispatchers.IO) {
+        val file = File(webSessionsDir, "$documentId.json")
+        if (file.exists()) {
+            runCatching {
+                val arr = JSONArray(file.readText(Charsets.UTF_8))
+                return@withContext (0 until arr.length()).map { idx ->
+                    val o = arr.getJSONObject(idx)
+                    com.kokoro.reader.web.WebPageSection(
+                        sectionId = o.getString("sectionId"),
+                        url = o.getString("url"),
+                        canonicalUrl = o.optString("canonicalUrl").takeIf { it.isNotBlank() && it != "null" },
+                        title = o.optString("title", fallbackTitle),
+                        pageNumber = o.optInt("pageNumber", idx + 1),
+                        blocks = parseBlocksJson(o.getString("blocksJson")),
+                        plainText = o.optString("plainText", ""),
+                        isAcademicPaper = o.optBoolean("isAcademicPaper", false),
+                        addedAtMs = o.optLong("addedAtMs", 0L)
+                    )
+                }
+            }
+        }
+        val existingBlocks = loadDocumentBlocks(documentId)
+        if (existingBlocks.isEmpty() || fallbackUrl.isNullOrBlank()) return@withContext emptyList()
+        listOf(
+            com.kokoro.reader.web.WebPageSection(
+                sectionId = "${documentId}_sec_1",
+                url = fallbackUrl,
+                canonicalUrl = fallbackUrl,
+                title = fallbackTitle,
+                pageNumber = 1,
+                blocks = existingBlocks,
+                plainText = existingBlocks.filter { it.includeInSpeech }.joinToString("\n\n") { it.displayText }
+            )
+        )
+    }
+
+    suspend fun appendWebContinuation(
+        document: DocumentItem,
+        article: com.kokoro.reader.web.ExtractedWebArticle
+    ): ContinuationAppendResult = withContext(Dispatchers.IO) {
+        val existingSections = loadWebSections(document.id, document.sourceUrl, document.title)
+        val updatedSections = com.kokoro.reader.web.WebReadingSessionManager.appendSectionPreservingOrder(
+            documentId = document.id,
+            existingSections = existingSections,
+            candidate = article
+        )
+        // Persist section manifest without raw HTML/credentials/cookies
+        val arr = JSONArray()
+        for (sec in updatedSections) {
+            arr.put(JSONObject().apply {
+                put("sectionId", sec.sectionId)
+                put("url", sec.url)
+                put("canonicalUrl", sec.canonicalUrl ?: JSONObject.NULL)
+                put("title", sec.title)
+                put("pageNumber", sec.pageNumber)
+                put("blocksJson", serializeBlocksJson(sec.blocks))
+                put("plainText", sec.plainText)
+                put("isAcademicPaper", sec.isAcademicPaper)
+                put("addedAtMs", sec.addedAtMs)
+            })
+        }
+        File(webSessionsDir, "${document.id}.json").writeText(arr.toString(), Charsets.UTF_8)
+
+        val allBlocks = updatedSections.flatMap { it.blocks }
+        val allPlain = updatedSections.joinToString("\n\n") { it.plainText }
+        File(textDir, "${document.id}.txt").writeText(allPlain, Charsets.UTF_8)
+        saveBlocks(document.id, allBlocks)
+        File(blocksDir, "${document.id}.v3").writeText("3")
+
+        val allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
+        val newSecPrefix = updatedSections.lastOrNull()?.sectionId ?: ""
+        val startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(newSecPrefix) == true }.coerceAtLeast(0)
+        val totalWords = allSegments.sumOf { it.wordCount }
+        val updatedDoc = document.copy(
+            totalSegments = allSegments.size,
+            wordCount = totalWords,
+            lastOpenedAt = System.currentTimeMillis()
+        )
+        database.documentDao().insertDocument(DocumentEntity.fromDomain(updatedDoc))
+        refreshDocuments()
+        ContinuationAppendResult(updatedDoc, allBlocks, allSegments, startSeg)
+    }
+
     suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {
         val doc = database.documentDao().getDocumentById(documentId)
         doc?.let {
@@ -567,8 +662,10 @@ class DocumentRepository(
             File(textDir, "$documentId.txt").delete()
             File(blocksDir, "$documentId.json").delete()
             File(blocksDir, "$documentId.v3").delete()
+            File(blocksDir, "$documentId.v4").delete()
             File(imagesDir, documentId).deleteRecursively()
             File(coversDir, "$documentId.jpg").delete()
+            File(webSessionsDir, "$documentId.json").delete()
             database.cachedAudioDao().deleteByDocumentId(documentId)
             database.bookmarkDao().deleteAllBookmarksForDocument(documentId)
             database.documentDao().deleteDocumentById(documentId)
@@ -614,7 +711,7 @@ class DocumentRepository(
         }
     }
 
-    private fun saveBlocks(documentId: String, blocks: List<DocumentBlock>) {
+    private fun serializeBlocksJson(blocks: List<DocumentBlock>): String {
         val arr = JSONArray()
         for (b in blocks) {
             val obj = JSONObject().apply {
@@ -644,7 +741,11 @@ class DocumentRepository(
             }
             arr.put(obj)
         }
-        File(blocksDir, "$documentId.json").writeText(arr.toString(), Charsets.UTF_8)
+        return arr.toString()
+    }
+
+    private fun saveBlocks(documentId: String, blocks: List<DocumentBlock>) {
+        File(blocksDir, "$documentId.json").writeText(serializeBlocksJson(blocks), Charsets.UTF_8)
     }
 
     private fun parseBlocksJson(jsonStr: String): List<DocumentBlock> {

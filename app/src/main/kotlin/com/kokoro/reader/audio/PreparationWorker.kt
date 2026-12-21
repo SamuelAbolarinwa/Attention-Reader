@@ -94,6 +94,12 @@ class PreparationWorker(
         var idx = startSeg.coerceIn(0, segments.lastIndex)
 
         while (idx < segments.size && accumulatedMs < targetMs && !isStopped) {
+            // Never starve active live narration on PhononBackend's single-thread lock
+            while (!isStopped && app.narrationCoordinator.isActivelyPlayingOrBuffering()) {
+                kotlinx.coroutines.delay(500)
+            }
+            if (isStopped) break
+
             val seg = segments[idx]
             val speechText = seg.normalizedText.ifBlank { seg.text }
             if (speechText.isNotBlank()) {

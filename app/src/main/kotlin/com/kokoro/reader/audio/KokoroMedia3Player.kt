@@ -8,27 +8,33 @@ import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * KokoroMedia3Player bridges the central NarrationCoordinator to AndroidX Media3 Player.
+ * Bridges [NarrationCoordinator] to AndroidX Media3 Player for lock-screen, notification,
+ * and Bluetooth/AirPods AVRCP controls.
  *
- * This enables:
- * 1. Lock screen media controls with seekbar scrubber and metadata
- * 2. System notification media player with 15s skip back and forward
- * 3. Bluetooth headset / car AVRCP remote controls
- * 4. Audio focus management
+ * - Reports authoritative [NarrationCoordinator.desiredPlayWhenReady] so controls never
+ *   flash stale play/pause icons while transitions are pending.
+ * - Acknowledges play/pause commands asynchronously once accepted & applied by the
+ *   coordinator actor (without waiting for full synthesis completion).
  */
 class KokoroMedia3Player(
     private val coordinator: NarrationCoordinator
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
 
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     init {
+        scope.launch {
+            coordinator.desiredPlayWhenReady.collect {
+                invalidateState()
+            }
+        }
         scope.launch {
             coordinator.playbackState.collect {
                 invalidateState()
@@ -53,14 +59,14 @@ class KokoroMedia3Player(
 
     override fun getState(): State {
         val state = coordinator.playbackState.value
-        val isPlaying = state is AudioPlaybackState.Playing
-        val isPaused = state is AudioPlaybackState.Paused
+        val desiredPlay = coordinator.desiredPlayWhenReady.value
+        val isReady = state is AudioPlaybackState.Playing || state is AudioPlaybackState.Paused
         val isBuffering = state is AudioPlaybackState.Buffering ||
             state is AudioPlaybackState.Preparing ||
             state is AudioPlaybackState.LoadingModel
 
         val playerState = when {
-            isPlaying || isPaused -> Player.STATE_READY
+            isReady -> Player.STATE_READY
             isBuffering -> Player.STATE_BUFFERING
             state is AudioPlaybackState.Stopped || state is AudioPlaybackState.Completed -> Player.STATE_ENDED
             else -> Player.STATE_IDLE
@@ -68,8 +74,8 @@ class KokoroMedia3Player(
 
         val title = coordinator.documentTitle.value.ifBlank { "Attention Reader" }
         val voiceName = coordinator.currentVoice.name
-
         val coverFile = coordinator.currentCoverImagePath?.let { java.io.File(it) }?.takeIf { it.exists() }
+
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
             .setArtist("Attention Reader • $voiceName")
@@ -107,7 +113,7 @@ class KokoroMedia3Player(
 
         return State.Builder()
             .setAvailableCommands(commands)
-            .setPlayWhenReady(isPlaying || isBuffering, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlayWhenReady(desiredPlay, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             .setPlaybackState(playerState)
             .setSeekBackIncrementMs(NarrationCoordinator.SEEK_DELTA_MS)
             .setSeekForwardIncrementMs(NarrationCoordinator.SEEK_DELTA_MS)
@@ -117,12 +123,22 @@ class KokoroMedia3Player(
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-        if (playWhenReady) {
-            coordinator.resume()
+        val future = SettableFuture.create<Void>()
+        val ack = if (playWhenReady) {
+            coordinator.resumeAsync(source = CommandSource.MEDIA3)
         } else {
-            coordinator.pause()
+            coordinator.pauseAsync(reason = PauseReason.EXPLICIT_USER, source = CommandSource.MEDIA3)
         }
-        return Futures.immediateVoidFuture()
+        scope.launch {
+            try {
+                ack.await()
+                invalidateState()
+                future.set(null)
+            } catch (t: Throwable) {
+                future.setException(t)
+            }
+        }
+        return future
     }
 
     override fun handleSeek(
@@ -131,11 +147,11 @@ class KokoroMedia3Player(
         seekCommand: Int
     ): ListenableFuture<*> {
         when (seekCommand) {
-            Player.COMMAND_SEEK_BACK -> coordinator.seekRelativeMs(-NarrationCoordinator.SEEK_DELTA_MS)
-            Player.COMMAND_SEEK_FORWARD -> coordinator.seekRelativeMs(NarrationCoordinator.SEEK_DELTA_MS)
+            Player.COMMAND_SEEK_BACK -> coordinator.seekRelativeMs(-NarrationCoordinator.SEEK_DELTA_MS, CommandSource.MEDIA3)
+            Player.COMMAND_SEEK_FORWARD -> coordinator.seekRelativeMs(NarrationCoordinator.SEEK_DELTA_MS, CommandSource.MEDIA3)
             Player.COMMAND_SEEK_TO_NEXT -> coordinator.skipNextSegment()
             Player.COMMAND_SEEK_TO_PREVIOUS -> coordinator.skipPreviousSegment()
-            else -> coordinator.seekRelativeMs(0L)
+            else -> coordinator.seekRelativeMs(0L, CommandSource.MEDIA3)
         }
         return Futures.immediateVoidFuture()
     }
@@ -146,8 +162,7 @@ class KokoroMedia3Player(
     }
 
     override fun handleStop(): ListenableFuture<*> {
-        coordinator.stop()
+        coordinator.stop(CommandSource.MEDIA3)
         return Futures.immediateVoidFuture()
     }
 }
-

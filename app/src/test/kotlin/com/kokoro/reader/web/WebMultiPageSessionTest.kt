@@ -101,4 +101,18 @@ class WebMultiPageSessionTest {
         assertTrue(WebUrlSafety.normalizeAndValidateUrl("https://admin:pw@example.com").isFailure)
         assertTrue(WebUrlSafety.normalizeAndValidateUrl("https://example.com/page/2").isSuccess)
     }
+
+    @Test
+    fun repeatedContinuationAppendsOnlyOnceAndLocatesCorrectSection() {
+        val page1 = article("https://example.com/series/page/1", "Series", "Page one prose.")
+        val page2 = article("https://example.com/series/page/2", "Series - Page 2", "Page two prose.")
+        val s1 = WebReadingSessionManager.appendSectionPreservingOrder("docX", emptyList(), page1)
+        val s2 = WebReadingSessionManager.appendSectionPreservingOrder("docX", s1, page2)
+        val s2Dup = WebReadingSessionManager.appendSectionPreservingOrder("docX", s2, page2)
+        assertEquals(2, s2.size)
+        assertEquals(2, s2Dup.size)
+        val dupCheck = WebReadingSessionManager.classifyRelation(s2, page2)
+        assertTrue(dupCheck is ContinuationDecision.Duplicate)
+        assertEquals(s2[1].sectionId, (dupCheck as ContinuationDecision.Duplicate).existingSection.sectionId)
+    }
 }

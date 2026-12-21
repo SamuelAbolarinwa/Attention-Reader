@@ -295,8 +295,14 @@ fun ReaderScreen(
                     holder = webHolder,
                     isNarratingDifferentPage = isNarratingDifferentPage && playbackState is AudioPlaybackState.Playing,
                     narratingTitle = activeCoordTitle.ifBlank { uiState.document?.title.orEmpty() },
+                    isReadAloudBusy = uiState.isWebReadAloudBusy,
+                    onReadAloudAccepted = { targetUrl ->
+                        viewModel.markWebReadAloudAccepted(targetUrl)
+                    },
                     onUrlChanged = { newUrl -> viewModel.onWebPageNavigated(newUrl) },
                     onReadAloudCurrentPage = { url, htmlSnap, relNext, relPrev ->
+                        // Switch to Clean mode immediately once snapshot is retained (WebView stays alive in holder!)
+                        isWebMode = false
                         viewModel.readAloudFromWebPage(
                             currentUrl = url,
                             renderedHtmlSnapshot = htmlSnap,
@@ -604,6 +610,27 @@ fun ReaderScreen(
                             }
                         }
 
+                        if (uiState.webPrepStage != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = uiState.webPrepStage ?: "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                TextButton(onClick = { viewModel.dismissWebReadAloudPrompt() }) {
+                                    Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(2.dp)
+                            )
+                        }
                         if (uiState.prepStatus != null) {
                             Row(
                                 modifier = Modifier
@@ -810,23 +837,7 @@ fun ReaderScreen(
 
     when (val prompt = uiState.webReadAloudPrompt) {
         is WebReadAloudPrompt.None -> Unit
-        is WebReadAloudPrompt.Loading -> {
-            AlertDialog(
-                onDismissRequest = { viewModel.dismissWebReadAloudPrompt() },
-                title = { Text("Extracting webpage") },
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.padding(start = 12.dp))
-                        Text("Preparing current article for narration…", style = MaterialTheme.typography.bodyMedium)
-                    }
-                },
-                confirmButton = {}
-            )
-        }
+        is WebReadAloudPrompt.Loading -> Unit // Displayed inline below top bar (non-blocking)
         is WebReadAloudPrompt.AmbiguousContinuation -> {
             AlertDialog(
                 onDismissRequest = { viewModel.dismissWebReadAloudPrompt() },
@@ -861,6 +872,14 @@ fun ReaderScreen(
                 title = { Text("Could not read page") },
                 text = { Text(prompt.message, style = MaterialTheme.typography.bodyMedium) },
                 confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.dismissWebReadAloudPrompt()
+                        isWebMode = true
+                    }) {
+                        Text("Return to Web")
+                    }
+                },
+                dismissButton = {
                     TextButton(onClick = { viewModel.dismissWebReadAloudPrompt() }) {
                         Text("OK")
                     }

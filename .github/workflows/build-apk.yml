@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build & Test Kokoro Reader Debug APK
+    name: Build & Test Attention Reader Debug APK
     runs-on: ubuntu-latest
 
     steps:
@@ -23,22 +23,23 @@ jobs:
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
-            distribution: 'temurin'
-            java-version: '21'
-            cache: 'gradle'
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDK_MANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses > /dev/null || true
+          "$SDK_MANAGER" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Make Gradle Wrapper Executable
         run: chmod +x ./gradlew
 
-      - name: Ensure Native AAR Dependencies
+      - name: Ensure PDFBox AAR Dependency
         run: |
           mkdir -p app/libs
-          if [ ! -f "app/libs/sherpa-onnx-2.0.1.aar" ]; then
-            curl -L --retry 3 -o "app/libs/sherpa-onnx-2.0.1.aar" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-2.0.1.aar"
-          fi
           if [ ! -f "app/libs/pdfbox-android-2.0.27.0.aar" ]; then
             curl -L --retry 3 -o "app/libs/pdfbox-android-2.0.27.0.aar" "https://repo1.maven.org/maven2/com/tom-roush/pdfbox-android/2.0.27.0/pdfbox-android-2.0.27.0.aar"
           fi
@@ -52,8 +53,7 @@ jobs:
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Kokoro-Reader-Debug-APK
+          name: Attention-Reader-Debug-APK
           path: app/build/outputs/apk/debug/*.apk
           retention-days: 14
           if-no-files-found: error
-

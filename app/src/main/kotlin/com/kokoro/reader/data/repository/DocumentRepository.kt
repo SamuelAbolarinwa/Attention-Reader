@@ -29,6 +29,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,6 +50,7 @@ class DocumentRepository(
     private val coversDir = File(context.filesDir, "doc_covers").apply { mkdirs() }
     private val webSessionsDir = File(context.filesDir, "web_sessions").apply { mkdirs() }
     private val webTempDir = File(context.cacheDir, "web_temp").apply { mkdirs() }
+    private val webContinuationMutex = Mutex()
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
     private val _documents = MutableStateFlow<List<DocumentItem>>(emptyList())
@@ -612,47 +615,55 @@ class DocumentRepository(
         document: DocumentItem,
         article: com.kokoro.reader.web.ExtractedWebArticle
     ): ContinuationAppendResult = withContext(Dispatchers.IO) {
-        val existingSections = loadWebSections(document.id, document.sourceUrl, document.title)
-        val updatedSections = com.kokoro.reader.web.WebReadingSessionManager.appendSectionPreservingOrder(
-            documentId = document.id,
-            existingSections = existingSections,
-            candidate = article
-        )
-        // Persist section manifest without raw HTML/credentials/cookies
-        val arr = JSONArray()
-        for (sec in updatedSections) {
-            arr.put(JSONObject().apply {
-                put("sectionId", sec.sectionId)
-                put("url", sec.url)
-                put("canonicalUrl", sec.canonicalUrl ?: JSONObject.NULL)
-                put("title", sec.title)
-                put("pageNumber", sec.pageNumber)
-                put("blocksJson", serializeBlocksJson(sec.blocks))
-                put("plainText", sec.plainText)
-                put("isAcademicPaper", sec.isAcademicPaper)
-                put("addedAtMs", sec.addedAtMs)
-            })
+        webContinuationMutex.withLock {
+            val existingSections = loadWebSections(document.id, document.sourceUrl, document.title)
+            val updatedSections = com.kokoro.reader.web.WebReadingSessionManager.appendSectionPreservingOrder(
+                documentId = document.id,
+                existingSections = existingSections,
+                candidate = article
+            )
+            // Persist section manifest without raw HTML/credentials/cookies
+            val arr = JSONArray()
+            for (sec in updatedSections) {
+                arr.put(JSONObject().apply {
+                    put("sectionId", sec.sectionId)
+                    put("url", sec.url)
+                    put("canonicalUrl", sec.canonicalUrl ?: JSONObject.NULL)
+                    put("title", sec.title)
+                    put("pageNumber", sec.pageNumber)
+                    put("blocksJson", serializeBlocksJson(sec.blocks))
+                    put("plainText", sec.plainText)
+                    put("isAcademicPaper", sec.isAcademicPaper)
+                    put("addedAtMs", sec.addedAtMs)
+                })
+            }
+            val manifestFile = File(webSessionsDir, "${document.id}.json")
+            val tmpManifest = File(webSessionsDir, "${document.id}.json.tmp")
+            tmpManifest.writeText(arr.toString(), Charsets.UTF_8)
+            tmpManifest.renameTo(manifestFile)
+
+            val allBlocks = updatedSections.flatMap { it.blocks }
+            val allPlain = updatedSections.joinToString("\n\n") { it.plainText }
+            File(textDir, "${document.id}.txt").writeText(allPlain, Charsets.UTF_8)
+            saveBlocks(document.id, allBlocks)
+            File(blocksDir, "${document.id}.v3").writeText("3")
+
+            val allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
+            val targetSectionId = when (val rel = com.kokoro.reader.web.WebReadingSessionManager.classifyRelation(existingSections, article)) {
+                is com.kokoro.reader.web.ContinuationDecision.Duplicate -> rel.existingSection.sectionId
+                else -> updatedSections.lastOrNull()?.sectionId ?: ""
+            }
+            val startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(targetSectionId) == true }.coerceAtLeast(0)
+            val totalWords = allSegments.sumOf { it.wordCount }
+            val updatedDoc = document.copy(
+                totalSegments = allSegments.size,
+                wordCount = totalWords,
+                lastOpenedAt = System.currentTimeMillis()
+            )
+            database.documentDao().insertDocument(DocumentEntity.fromDomain(updatedDoc))
+            refreshDocuments()
+            ContinuationAppendResult(updatedDoc, allBlocks, allSegments, startSeg)
         }
-        File(webSessionsDir, "${document.id}.json").writeText(arr.toString(), Charsets.UTF_8)
-
-        val allBlocks = updatedSections.flatMap { it.blocks }
-        val allPlain = updatedSections.joinToString("\n\n") { it.plainText }
-        File(textDir, "${document.id}.txt").writeText(allPlain, Charsets.UTF_8)
-        saveBlocks(document.id, allBlocks)
-        File(blocksDir, "${document.id}.v3").writeText("3")
-
-        val allSegments = TextSegmenter.segmentBlocks(document.id, allBlocks)
-        val newSecPrefix = updatedSections.lastOrNull()?.sectionId ?: ""
-        val startSeg = allSegments.indexOfFirst { it.blockId?.startsWith(newSecPrefix) == true }.coerceAtLeast(0)
-        val totalWords = allSegments.sumOf { it.wordCount }
-        val updatedDoc = document.copy(
-            totalSegments = allSegments.size,
-            wordCount = totalWords,
-            lastOpenedAt = System.currentTimeMillis()
-        )
-        database.documentDao().insertDocument(DocumentEntity.fromDomain(updatedDoc))
-        refreshDocuments()
-        ContinuationAppendResult(updatedDoc, allBlocks, allSegments, startSeg)
     }
 
     suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {

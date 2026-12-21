@@ -44,7 +44,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 sealed class WebReadAloudPrompt {
     data object None : WebReadAloudPrompt()
-    data class Loading(val url: String) : WebReadAloudPrompt()
+    data class Loading(val url: String, val stage: String = "Reading webpage…") : WebReadAloudPrompt()
     data class AmbiguousContinuation(val article: ExtractedWebArticle) : WebReadAloudPrompt()
     data class Error(val message: String) : WebReadAloudPrompt()
 }
@@ -69,7 +69,9 @@ data class ReaderUiState(
     val activeMatchIdx: Int = -1,
     val prepStatus: String? = null,
     val prepProgress: Int = 0,
-    val webReadAloudPrompt: WebReadAloudPrompt = WebReadAloudPrompt.None
+    val webReadAloudPrompt: WebReadAloudPrompt = WebReadAloudPrompt.None,
+    val isWebReadAloudBusy: Boolean = false,
+    val webPrepStage: String? = null
 )
 
 class ReaderViewModel(
@@ -87,6 +89,9 @@ class ReaderViewModel(
     private var prepObserveJob: Job? = null
     private var webExtractJob: Job? = null
     private val webSessionGuard = WebSessionGuard()
+    private val webContentRevision = AtomicLong(1L)
+    @Volatile private var activeWebRequestKey: String? = null
+    @Volatile private var webAutoPlayPermitted: Boolean = true
 
     @Volatile private var loadedDocumentId: String? = null
     @Volatile private var pendingPlayForDocumentId: String? = null
@@ -264,6 +269,10 @@ class ReaderViewModel(
             }
             return
         }
+        // If user pauses during webpage preparation, suppress autoplay once extraction completes
+        if (_uiState.value.isWebReadAloudBusy && webAutoPlayPermitted) {
+            webAutoPlayPermitted = false
+        }
         ensureDocumentBoundToCoordinator()
         narrationCoordinator.togglePlayPause()
     }
@@ -434,8 +443,28 @@ class ReaderViewModel(
         webSessionGuard.onNavigate(newUrl)
     }
 
+    /** Called synchronously BEFORE WebView evaluateJavascript so rapid taps cannot duplicate requests. */
+    fun markWebReadAloudAccepted(targetUrl: String) {
+        val docId = _uiState.value.document?.id ?: return
+        val normUrl = com.kokoro.reader.web.WebUrlSafety.stripTrackingParameters(targetUrl)
+        val reqKey = "${docId}|$normUrl|${webSessionGuard.beginExtraction(targetUrl).generationId}"
+        if (activeWebRequestKey == reqKey && _uiState.value.isWebReadAloudBusy) return
+        activeWebRequestKey = reqKey
+        webAutoPlayPermitted = true
+        _uiState.value = _uiState.value.copy(
+            isWebReadAloudBusy = true,
+            webPrepStage = "Reading webpage…",
+            webReadAloudPrompt = WebReadAloudPrompt.Loading(targetUrl, "Reading webpage…")
+        )
+    }
+
     fun dismissWebReadAloudPrompt() {
-        _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.None)
+        activeWebRequestKey = null
+        _uiState.value = _uiState.value.copy(
+            isWebReadAloudBusy = false,
+            webPrepStage = null,
+            webReadAloudPrompt = WebReadAloudPrompt.None
+        )
     }
 
     fun readAloudFromWebPage(
@@ -446,65 +475,102 @@ class ReaderViewModel(
         onOpenNewDocument: (String) -> Unit
     ) {
         val currentDoc = _uiState.value.document ?: return
+        val normUrl = com.kokoro.reader.web.WebUrlSafety.stripTrackingParameters(currentUrl)
         val request = webSessionGuard.beginExtraction(currentUrl)
+        val reqKey = "${currentDoc.id}|$normUrl|${request.generationId}"
+
+        // Reuse/ignore duplicate in-flight request for the exact same page identity instead of restarting
+        if (webExtractJob?.isActive == true && activeWebRequestKey == reqKey) {
+            return
+        }
+        activeWebRequestKey = reqKey
         webExtractJob?.cancel()
-        _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.Loading(currentUrl))
+        _uiState.value = _uiState.value.copy(
+            isWebReadAloudBusy = true,
+            webPrepStage = "Extracting text…",
+            webReadAloudPrompt = WebReadAloudPrompt.Loading(currentUrl, "Extracting text…")
+        )
 
         webExtractJob = viewModelScope.launch {
-            val extracted: ExtractedWebArticle? = withContext(Dispatchers.IO) {
-                // First try extracting from rendered DOM snapshot (supports JS-rendered pages)
-                val fromDom = renderedHtmlSnapshot?.takeIf { it.length >= 200 }?.let { html ->
-                    runCatching { WebArticleExtractor.extract(html, currentUrl, currentDoc.id) }.getOrNull()
-                }
-                if (fromDom != null && fromDom.quality == ExtractionQuality.GOOD) {
-                    fromDom
-                } else {
-                    // Fall back to static safe fetch (also resolves arXiv HTML cleanly)
-                    when (val res = documentRepository.importWebUrl(currentUrl)) {
-                        is WebImportResult.Success -> res.article
-                        is WebImportResult.LowQuality -> fromDom ?: res.article
-                        else -> fromDom
+            try {
+                val extracted: ExtractedWebArticle? = withContext(Dispatchers.IO) {
+                    val fromDom = renderedHtmlSnapshot?.takeIf { it.length >= 200 }?.let { html ->
+                        runCatching { WebArticleExtractor.extract(html, currentUrl, currentDoc.id) }.getOrNull()
+                    }
+                    if (fromDom != null && fromDom.quality == ExtractionQuality.GOOD) {
+                        fromDom
+                    } else {
+                        when (val res = documentRepository.importWebUrl(currentUrl)) {
+                            is WebImportResult.Success -> res.article
+                            is WebImportResult.LowQuality -> fromDom ?: res.article
+                            else -> fromDom
+                        }
                     }
                 }
-            }
 
-            // Discard stale result if user navigated elsewhere while extracting
-            if (!webSessionGuard.isStillCurrent(request)) {
-                return@launch
-            }
-
-            if (extracted == null || extracted.blocks.isEmpty() || extracted.plainText.isBlank()) {
-                _uiState.value = _uiState.value.copy(
-                    webReadAloudPrompt = WebReadAloudPrompt.Error("Could not extract a readable article from this page. Your current narration is unchanged.")
-                )
-                return@launch
-            }
-
-            val existingSections = withContext(Dispatchers.IO) {
-                documentRepository.loadWebSections(currentDoc.id, currentDoc.sourceUrl, currentDoc.title)
-            }
-            val decision = WebReadingSessionManager.classifyRelation(
-                existingSections = existingSections,
-                candidate = extracted,
-                hasRelNextOrPrev = !relNextHint.isNullOrBlank() || !relPrevHint.isNullOrBlank()
-            )
-
-            when (decision) {
-                is ContinuationDecision.Duplicate -> {
-                    _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.None)
-                    val targetSeg = _uiState.value.segments.firstOrNull { seg ->
-                        seg.blockId?.startsWith(decision.existingSection.sectionId) == true
-                    }?.index ?: 0
-                    narrationCoordinator.play(targetSeg, 0)
+                if (!webSessionGuard.isStillCurrent(request) || activeWebRequestKey != reqKey) {
+                    return@launch
                 }
-                is ContinuationDecision.Continuation -> {
-                    continueCurrentWebDocument(currentDoc, extracted, onOpenNewDocument)
-                }
-                is ContinuationDecision.Ambiguous,
-                is ContinuationDecision.Unrelated -> {
+
+                if (extracted == null || extracted.blocks.isEmpty() || extracted.plainText.isBlank()) {
                     _uiState.value = _uiState.value.copy(
-                        webReadAloudPrompt = WebReadAloudPrompt.AmbiguousContinuation(extracted)
+                        isWebReadAloudBusy = false,
+                        webPrepStage = null,
+                        webReadAloudPrompt = WebReadAloudPrompt.Error("Could not extract a readable article from this page. Your current narration is unchanged.")
                     )
+                    return@launch
+                }
+
+                _uiState.value = _uiState.value.copy(
+                    webPrepStage = "Preparing article…",
+                    webReadAloudPrompt = WebReadAloudPrompt.Loading(currentUrl, "Preparing article…")
+                )
+
+                val existingSections = withContext(Dispatchers.IO) {
+                    documentRepository.loadWebSections(currentDoc.id, currentDoc.sourceUrl, currentDoc.title)
+                }
+                val decision = WebReadingSessionManager.classifyRelation(
+                    existingSections = existingSections,
+                    candidate = extracted,
+                    hasRelNextOrPrev = !relNextHint.isNullOrBlank() || !relPrevHint.isNullOrBlank()
+                )
+
+                when (decision) {
+                    is ContinuationDecision.Duplicate -> {
+                        val targetSeg = _uiState.value.segments.firstOrNull { seg ->
+                            seg.blockId?.startsWith(decision.existingSection.sectionId) == true
+                        }?.index
+                        _uiState.value = _uiState.value.copy(
+                            isWebReadAloudBusy = false,
+                            webPrepStage = null,
+                            webReadAloudPrompt = WebReadAloudPrompt.None
+                        )
+                        if (targetSeg != null) {
+                            _uiState.value = _uiState.value.copy(activeSegmentIndex = targetSeg, activeWordIndex = 0, isAutoScrollSuspended = false)
+                            if (webAutoPlayPermitted) {
+                                narrationCoordinator.play(targetSeg, 0)
+                            }
+                        } else {
+                            _uiState.value = _uiState.value.copy(
+                                webReadAloudPrompt = WebReadAloudPrompt.Error("This page is already saved, but its section position could not be resolved.")
+                            )
+                        }
+                    }
+                    is ContinuationDecision.Continuation -> {
+                        continueCurrentWebDocument(currentDoc, extracted, onOpenNewDocument)
+                    }
+                    is ContinuationDecision.Ambiguous,
+                    is ContinuationDecision.Unrelated -> {
+                        _uiState.value = _uiState.value.copy(
+                            isWebReadAloudBusy = false,
+                            webPrepStage = null,
+                            webReadAloudPrompt = WebReadAloudPrompt.AmbiguousContinuation(extracted)
+                        )
+                    }
+                }
+            } finally {
+                if (activeWebRequestKey == reqKey && _uiState.value.webReadAloudPrompt !is WebReadAloudPrompt.Loading) {
+                    activeWebRequestKey = null
                 }
             }
         }
@@ -513,7 +579,11 @@ class ReaderViewModel(
     fun confirmContinueCurrentArticle(article: ExtractedWebArticle, onDone: () -> Unit = {}) {
         val doc = _uiState.value.document ?: return
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.Loading(article.sourceUrl))
+            _uiState.value = _uiState.value.copy(
+                isWebReadAloudBusy = true,
+                webPrepStage = "Preparing article…",
+                webReadAloudPrompt = WebReadAloudPrompt.Loading(article.sourceUrl, "Preparing article…")
+            )
             continueCurrentWebDocument(doc, article) {}
             onDone()
         }
@@ -521,9 +591,18 @@ class ReaderViewModel(
 
     fun confirmSaveAsNewWebDocument(article: ExtractedWebArticle, onOpenNewDocument: (String) -> Unit) {
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.Loading(article.sourceUrl))
+            _uiState.value = _uiState.value.copy(
+                isWebReadAloudBusy = true,
+                webPrepStage = "Preparing article…",
+                webReadAloudPrompt = WebReadAloudPrompt.Loading(article.sourceUrl, "Preparing article…")
+            )
             val saved = documentRepository.saveExtractedWebArticle(article)
-            _uiState.value = _uiState.value.copy(webReadAloudPrompt = WebReadAloudPrompt.None)
+            activeWebRequestKey = null
+            _uiState.value = _uiState.value.copy(
+                isWebReadAloudBusy = false,
+                webPrepStage = null,
+                webReadAloudPrompt = WebReadAloudPrompt.None
+            )
             onOpenNewDocument(saved.id)
         }
     }
@@ -538,7 +617,10 @@ class ReaderViewModel(
         val newSegments = appended.allSegments
         val startSeg = appended.newSectionStartSegmentIndex
         val chapters = ChapterExtractor.extractChapters(newBlocks, newSegments)
+        val shouldPlay = webAutoPlayPermitted
+        val newRev = webContentRevision.incrementAndGet()
 
+        activeWebRequestKey = null
         _uiState.value = _uiState.value.copy(
             document = appended.updatedDocument,
             blocks = newBlocks,
@@ -546,10 +628,14 @@ class ReaderViewModel(
             chapters = chapters,
             activeSegmentIndex = startSeg,
             activeWordIndex = 0,
+            isAutoScrollSuspended = false,
+            isWebReadAloudBusy = false,
+            webPrepStage = null,
             webReadAloudPrompt = WebReadAloudPrompt.None
         )
 
-        narrationCoordinator.prepareDocument(
+        // Atomic coordinator command: cannot interleave prepare & play or autoplay after user Pause!
+        narrationCoordinator.prepareAndPlay(
             documentId = doc.id,
             title = doc.title,
             documentSegments = newSegments,
@@ -557,9 +643,9 @@ class ReaderViewModel(
             voice = _uiState.value.currentVoice,
             speed = _uiState.value.currentSpeed,
             coverImagePath = doc.coverImagePath,
-            preserveIfActive = false
+            contentRevision = newRev,
+            onlyIfDesiredPlaying = !shouldPlay
         )
-        narrationCoordinator.play(startSeg, 0)
     }
 
     fun setAutoScrollSuspended(suspended: Boolean) {

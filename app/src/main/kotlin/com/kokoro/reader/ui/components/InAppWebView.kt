@@ -68,6 +68,8 @@ class WebViewSessionHolder(val initialUrl: String) {
     var currentTitle: String = ""
     var canGoBack: Boolean = false
     var canGoForward: Boolean = false
+    @Volatile var isCapturingSnapshot: Boolean = false
+        private set
 
     fun destroy() {
         val wv = webView ?: return
@@ -85,11 +87,13 @@ class WebViewSessionHolder(val initialUrl: String) {
      * Captures a bounded (<= 2 MB) snapshot of the rendered DOM + rel="next"/"prev" hint
      * strictly on explicit user "Read aloud" action (no JS bridges exposed to web content).
      */
-    fun captureRenderedSnapshot(callback: (html: String?, relNext: String?, relPrev: String?) -> Unit) {
+    fun captureRenderedSnapshot(callback: (html: String?, relNext: String?, relPrev: String?) -> Unit): Boolean {
+        if (isCapturingSnapshot) return false
         val wv = webView ?: run {
             callback(null, null, null)
-            return
+            return true
         }
+        isCapturingSnapshot = true
         val script = """
             (function(){
               try {
@@ -106,8 +110,9 @@ class WebViewSessionHolder(val initialUrl: String) {
               }
             })();
         """.trimIndent()
-        try {
+        return try {
             wv.evaluateJavascript(script) { raw ->
+                isCapturingSnapshot = false
                 try {
                     if (raw.isNullOrBlank() || raw == "null") {
                         callback(null, null, null)
@@ -127,8 +132,11 @@ class WebViewSessionHolder(val initialUrl: String) {
                     callback(null, null, null)
                 }
             }
+            true
         } catch (_: Throwable) {
+            isCapturingSnapshot = false
             callback(null, null, null)
+            true
         }
     }
 }
@@ -147,6 +155,8 @@ fun InAppWebView(
     holder: WebViewSessionHolder,
     isNarratingDifferentPage: Boolean,
     narratingTitle: String,
+    isReadAloudBusy: Boolean = false,
+    onReadAloudAccepted: (String) -> Unit = {},
     onUrlChanged: (String) -> Unit,
     onReadAloudCurrentPage: (url: String, htmlSnapshot: String?, relNext: String?, relPrev: String?) -> Unit,
     onSwitchToClean: () -> Unit,
@@ -210,11 +220,15 @@ fun InAppWebView(
                 )
                 Surface(
                     onClick = {
+                        if (isReadAloudBusy || holder.isCapturingSnapshot) return@Surface
                         val targetUrl = holder.webView?.url ?: currentUrl
+                        // Set busy immediately BEFORE async evaluateJavascript snapshot
+                        onReadAloudAccepted(targetUrl)
                         holder.captureRenderedSnapshot { html, relNext, relPrev ->
                             onReadAloudCurrentPage(targetUrl, html, relNext, relPrev)
                         }
                     },
+                    enabled = !isReadAloudBusy,
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant
                 ) {
@@ -222,9 +236,18 @@ fun InAppWebView(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Default.GraphicEq, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Icon(
+                            Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = if (isReadAloudBusy) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                        )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Read aloud", style = MaterialTheme.typography.labelSmall)
+                        Text(
+                            if (isReadAloudBusy) "Reading…" else "Read aloud",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isReadAloudBusy) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
                 IconButton(

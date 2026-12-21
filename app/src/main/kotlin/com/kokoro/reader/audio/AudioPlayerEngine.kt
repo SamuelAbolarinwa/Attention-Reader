@@ -55,12 +55,14 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
     private val scope = CoroutineScope(Dispatchers.Main + Job())
 
     var onSegmentCompleted: (() -> Unit)? = null
-    override var onAudioFocusPaused: (() -> Unit)? = null
+    override var onAudioFocusPaused: ((PauseReason) -> Unit)? = null
 
     @Volatile
     private var streamTrack: AudioTrack? = null
     @Volatile
     private var streamSessionId: Long = -1L
+    @Volatile
+    private var streamPaused: Boolean = false
     private val streamLock = Any()
 
     private var isNoisyReceiverRegistered = false
@@ -69,7 +71,7 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
                 Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY received — pausing playback")
                 pause()
-                onAudioFocusPaused?.invoke()
+                onAudioFocusPaused?.invoke(PauseReason.BECOMING_NOISY)
             }
         }
     }
@@ -378,47 +380,65 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
         audioTrack = null
     }
 
-    private fun requestAudioFocus(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+    private val focusLock = Any()
+    @Volatile private var hasAudioFocus = false
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        handleAudioFocusChange(focusChange)
+    }
+    private val legacyFocusRequest: AudioFocusRequest? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )
-                .setOnAudioFocusChangeListener { focusChange ->
-                    handleAudioFocusChange(focusChange)
-                }
+                .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
-            audioFocusRequest = focusRequest
-            audioManager.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else null
+    }
+
+    private fun requestAudioFocus(): Boolean = synchronized(focusLock) {
+        if (hasAudioFocus) return@synchronized true
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = legacyFocusRequest ?: return@synchronized false
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } else {
             @Suppress("DEPRECATION")
             audioManager.requestAudioFocus(
-                { handleAudioFocusChange(it) },
+                focusChangeListener,
                 AudioManager.STREAM_MUSIC,
                 AudioManager.AUDIOFOCUS_GAIN
             ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
+        hasAudioFocus = granted
+        granted
     }
 
-    private fun abandonAudioFocus() {
+    private fun abandonAudioFocus() = synchronized(focusLock) {
+        hasAudioFocus = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            legacyFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
             audioFocusRequest = null
         } else {
             @Suppress("DEPRECATION")
-            audioManager.abandonAudioFocus { }
+            audioManager.abandonAudioFocus(focusChangeListener)
         }
     }
 
     private fun handleAudioFocusChange(focusChange: Int) {
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                synchronized(focusLock) { hasAudioFocus = false }
                 pause()
-                onAudioFocusPaused?.invoke()
+                onAudioFocusPaused?.invoke(PauseReason.FOCUS_LOSS_PERMANENT)
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                synchronized(focusLock) { hasAudioFocus = false }
+                pause()
+                onAudioFocusPaused?.invoke(PauseReason.FOCUS_LOSS_TRANSIENT)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 runCatching { audioTrack?.setVolume(0.3f) }
@@ -427,10 +447,12 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                synchronized(focusLock) { hasAudioFocus = true }
                 runCatching { audioTrack?.setVolume(1.0f) }
                 synchronized(streamLock) {
                     runCatching { streamTrack?.setVolume(1.0f) }
                 }
+                // Never auto-resume after an explicit user pause or headphone disconnect
             }
         }
     }
@@ -509,6 +531,7 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
                 }
                 streamTrack = created
                 streamSessionId = sessionId
+                streamPaused = false
                 Log.i(TAG, "Started MODE_STREAM AudioTrack for session=$sessionId (24kHz float mono, buffer=$bufferSize, speed=${playbackSpeed}x)")
                 true
             } catch (e: Throwable) {
@@ -529,24 +552,30 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
         if (samples.isEmpty()) return 0
         val track = synchronized(streamLock) {
             if (streamSessionId != sessionId) return AudioOutputPort.ERR_STALE_SESSION
+            if (streamPaused) return AudioOutputPort.ERR_PAUSED
             streamTrack ?: return AudioOutputPort.ERR_OUTPUT_DEAD
         }
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             return AudioOutputPort.ERR_OUTPUT_DEAD
         }
+        if (track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+            return AudioOutputPort.ERR_PAUSED
+        }
         return try {
             val res = track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-            if (res == AudioTrack.ERROR_DEAD_OBJECT || res == AudioTrack.ERROR_INVALID_OPERATION) {
-                AudioOutputPort.ERR_OUTPUT_DEAD
-            } else {
-                res
+            when {
+                streamPaused || streamSessionId != sessionId -> {
+                    if (streamSessionId != sessionId) AudioOutputPort.ERR_STALE_SESSION
+                    else AudioOutputPort.ERR_PAUSED
+                }
+                res == AudioTrack.ERROR_DEAD_OBJECT || res == AudioTrack.ERROR_INVALID_OPERATION -> AudioOutputPort.ERR_OUTPUT_DEAD
+                else -> res
             }
         } catch (e: IllegalStateException) {
-            Log.w(TAG, "writeStreamFloatPcm illegal state for session=$sessionId: ${e.message}")
-            AudioOutputPort.ERR_OUTPUT_DEAD
+            if (streamPaused) AudioOutputPort.ERR_PAUSED else AudioOutputPort.ERR_OUTPUT_DEAD
         } catch (e: Exception) {
             Log.w(TAG, "writeStreamFloatPcm error for session=$sessionId: ${e.message}")
-            AudioOutputPort.ERR_OUTPUT_DEAD
+            if (streamPaused) AudioOutputPort.ERR_PAUSED else AudioOutputPort.ERR_OUTPUT_DEAD
         }
     }
 
@@ -601,36 +630,56 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
 
     fun getStreamPlaybackHeadFrames(): Long = getStreamPlaybackHeadFrames(synchronized(streamLock) { streamSessionId })
 
-    fun pauseStream() {
-        synchronized(streamLock) {
+    override fun pauseStream(sessionId: Long): Boolean {
+        return synchronized(streamLock) {
+            if (streamSessionId != sessionId) return@synchronized false
+            val track = streamTrack ?: return@synchronized false
+            if (track.state != AudioTrack.STATE_INITIALIZED) return@synchronized false
+            streamPaused = true
             try {
-                streamTrack?.let {
-                    if (it.state == AudioTrack.STATE_INITIALIZED && it.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        it.pause()
-                    }
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
                 }
+                true
             } catch (e: Exception) {
-                Log.w(TAG, "pauseStream error: ${e.message}")
+                Log.w(TAG, "pauseStream error for session=$sessionId: ${e.message}")
+                false
             }
         }
     }
 
-    fun resumeStream(): Boolean {
+    override fun resumeStream(sessionId: Long): Boolean {
         if (!requestAudioFocus()) return false
-        synchronized(streamLock) {
+        return synchronized(streamLock) {
+            if (streamSessionId != sessionId) return@synchronized false
+            val track = streamTrack ?: return@synchronized false
+            if (track.state != AudioTrack.STATE_INITIALIZED) return@synchronized false
             try {
-                streamTrack?.let {
-                    if (it.state == AudioTrack.STATE_INITIALIZED && it.playState == AudioTrack.PLAYSTATE_PAUSED) {
-                        it.play()
-                        return true
-                    }
+                track.setVolume(1.0f)
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
                 }
+                streamPaused = false
+                true
             } catch (e: Exception) {
-                Log.w(TAG, "resumeStream error: ${e.message}")
+                Log.w(TAG, "resumeStream error for session=$sessionId: ${e.message}")
+                false
             }
-            return false
         }
     }
+
+    override fun isSessionTrackValid(sessionId: Long): Boolean {
+        return synchronized(streamLock) {
+            streamSessionId == sessionId &&
+                streamTrack?.state == AudioTrack.STATE_INITIALIZED
+        }
+    }
+
+    fun pauseStream() {
+        pauseStream(synchronized(streamLock) { streamSessionId })
+    }
+
+    fun resumeStream(): Boolean = resumeStream(synchronized(streamLock) { streamSessionId })
 
     override fun setStreamSpeed(sessionId: Long, speed: Float) {
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
@@ -682,6 +731,7 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
             toRelease = streamTrack
             streamTrack = null
             streamSessionId = -1L
+            streamPaused = false
         }
         safeReleaseTrack(toRelease)
     }

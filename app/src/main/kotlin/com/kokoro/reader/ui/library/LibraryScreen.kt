@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
@@ -78,8 +79,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import android.content.Intent
+import java.io.File
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,8 +111,17 @@ fun LibraryScreen(
 
     val activeDocId by narrationCoordinator.activeDocumentId.collectAsState()
     val activeDocTitle by narrationCoordinator.documentTitle.collectAsState()
+    val activeCoverPath by narrationCoordinator.coverImagePath.collectAsState()
     val playbackState by narrationCoordinator.playbackState.collectAsState()
     val progressFraction by narrationCoordinator.progressFraction.collectAsState()
+    val clipboardManager = LocalClipboardManager.current
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+        }
+    }
 
     var showSearch by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
@@ -230,6 +243,7 @@ fun LibraryScreen(
                         voiceName = narrationCoordinator.currentVoice.name,
                         progress = progressFraction,
                         playbackState = playbackState,
+                        coverImagePath = activeCoverPath,
                         onOpenReader = { onOpenDocument(activeDocId) },
                         onRewind15 = { narrationCoordinator.seekRelativeMs(-15000L) },
                         onPlayPause = { narrationCoordinator.togglePlayPause() }
@@ -398,7 +412,8 @@ fun LibraryScreen(
                             onClick = { onOpenDocument(doc.id) },
                             onDelete = { viewModel.deleteDocument(doc.id) },
                             onToggleArchive = { viewModel.toggleArchive(doc) },
-                            onClearCache = { viewModel.clearDocumentAudioCache(doc.id) }
+                            onClearCache = { viewModel.clearDocumentAudioCache(doc.id) },
+                            onOpenOriginalUrl = { url -> openExternalUrl(url) }
                         )
                     }
 
@@ -435,6 +450,15 @@ fun LibraryScreen(
                 )
                 Spacer(modifier = Modifier.height(16.dp))
 
+                AddSheetOption(
+                    icon = Icons.Default.Link,
+                    title = "Paste a link",
+                    subtitle = "Import an article or arXiv paper for offline reading",
+                    onClick = {
+                        showAddSheet = false
+                        viewModel.openWebImportDialog()
+                    }
+                )
                 AddSheetOption(
                     icon = Icons.Default.FolderOpen,
                     title = "Open document",
@@ -517,6 +541,174 @@ fun LibraryScreen(
                 }
             }
         )
+    }
+
+    when (val webState = uiState.webImportState) {
+        is WebImportDialogState.Hidden -> Unit
+        is WebImportDialogState.Input -> {
+            var urlText by remember(webState.initialUrl) { mutableStateOf(webState.initialUrl) }
+            AlertDialog(
+                onDismissRequest = { viewModel.cancelWebImport() },
+                title = { Text("Paste a link") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Import a public web article or arXiv paper for offline narration.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = urlText,
+                            onValueChange = { urlText = it },
+                            placeholder = { Text("https://arxiv.org/abs/...") },
+                            singleLine = true,
+                            isError = webState.error != null,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (webState.error != null) {
+                            Text(
+                                text = webState.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        TextButton(onClick = {
+                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                            if (clip.isNotEmpty()) urlText = clip
+                        }) {
+                            Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Paste")
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { viewModel.startWebImport(urlText, onOpenDocument) },
+                        enabled = urlText.isNotBlank()
+                    ) {
+                        Text("Import")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { viewModel.cancelWebImport() }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+        is WebImportDialogState.Loading -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.cancelWebImport() },
+                title = { Text("Importing link") },
+                text = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Text(webState.message, style = MaterialTheme.typography.bodyMedium)
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { viewModel.cancelWebImport() }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+        is WebImportDialogState.LowQuality -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.cancelWebImport() },
+                title = { Text("Limited content detected") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(webState.reason, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "You can import the available text, open the page in your browser, or paste the article text manually.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.confirmImportLowQuality(webState.article, onOpenDocument) }) {
+                        Text("Import anyway")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            openExternalUrl(webState.article.sourceUrl)
+                            viewModel.cancelWebImport()
+                        }) {
+                            Text("Open in browser")
+                        }
+                        TextButton(onClick = {
+                            viewModel.cancelWebImport()
+                            onNavigateToPasteText()
+                        }) {
+                            Text("Paste text")
+                        }
+                    }
+                }
+            )
+        }
+        is WebImportDialogState.OfferPdf -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.cancelWebImport() },
+                title = { Text("Import PDF instead?") },
+                text = { Text(webState.reason, style = MaterialTheme.typography.bodyMedium) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        viewModel.confirmImportPdfFallback(
+                            state = webState,
+                            tempDir = File(context.cacheDir, "web_temp"),
+                            onImportSuccess = onOpenDocument
+                        )
+                    }) {
+                        Text("Import PDF")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            openExternalUrl(webState.pdfUrl)
+                            viewModel.cancelWebImport()
+                        }) {
+                            Text("Browser")
+                        }
+                        TextButton(onClick = { viewModel.cancelWebImport() }) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            )
+        }
+        is WebImportDialogState.Error -> {
+            AlertDialog(
+                onDismissRequest = { viewModel.cancelWebImport() },
+                title = { Text("Could not import link") },
+                text = { Text(webState.message, style = MaterialTheme.typography.bodyMedium) },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.startWebImport(webState.url, onOpenDocument) }) {
+                        Text("Retry")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            openExternalUrl(webState.url)
+                            viewModel.cancelWebImport()
+                        }) {
+                            Text("Browser")
+                        }
+                        TextButton(onClick = { viewModel.cancelWebImport() }) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            )
+        }
     }
 }
 

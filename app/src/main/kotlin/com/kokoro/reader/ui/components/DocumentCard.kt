@@ -1,5 +1,7 @@
 package com.kokoro.reader.ui.components
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -7,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -18,6 +21,7 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -35,6 +39,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.DocumentType
 import com.kokoro.reader.ui.theme.SemanticSuccessDark
+import java.io.File
 import kotlin.math.abs
 
 @Composable
@@ -51,6 +58,7 @@ fun DocumentCard(
     onDelete: () -> Unit,
     onToggleArchive: () -> Unit = {},
     onClearCache: () -> Unit = {},
+    onOpenOriginalUrl: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var showMenu by remember { mutableStateOf(false) }
@@ -72,7 +80,16 @@ fun DocumentCard(
         DocumentType.PDF -> "PDF"
         DocumentType.DOCX -> "DOCX"
         DocumentType.EPUB -> "EPUB"
+        DocumentType.WEB -> if (document.isAcademicPaper) "ARXIV" else "WEB"
         DocumentType.TEXT -> "TXT"
+    }
+    val coverBitmap = remember(document.coverImagePath) {
+        val path = document.coverImagePath
+        if (path.isNullOrBlank()) null
+        else runCatching {
+            val f = File(path)
+            if (f.exists()) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
+        }.getOrNull()
     }
     val cleanTitle = document.title
         .replace(Regex("""\.(pdf|docx|epub|txt)$""", RegexOption.IGNORE_CASE), "")
@@ -88,22 +105,32 @@ fun DocumentCard(
             .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Minimal restrained cover thumbnail (no cramped filename overlay)
+        // Real webpage cover (clean center crop, zero overlays) or restrained fallback cover
         Box(
             modifier = Modifier
                 .width(52.dp)
                 .height(72.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(coverBg)
-                .padding(6.dp)
         ) {
-            Text(
-                text = typeLabel,
-                color = Color(0xFFA6A6A6),
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.align(Alignment.BottomStart)
-            )
+            if (coverBitmap != null) {
+                Image(
+                    bitmap = coverBitmap,
+                    contentDescription = cleanTitle,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(
+                    text = typeLabel,
+                    color = Color(0xFFA6A6A6),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                )
+            }
         }
 
         Spacer(modifier = Modifier.width(14.dp))
@@ -192,6 +219,18 @@ fun DocumentCard(
                 expanded = showMenu,
                 onDismissRequest = { showMenu = false }
             ) {
+                if (!document.sourceUrl.isNullOrBlank() && onOpenOriginalUrl != null) {
+                    DropdownMenuItem(
+                        text = { Text("Open original webpage") },
+                        leadingIcon = {
+                            Icon(Icons.Default.OpenInBrowser, contentDescription = null)
+                        },
+                        onClick = {
+                            onOpenOriginalUrl(document.sourceUrl)
+                            showMenu = false
+                        }
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text(if (document.isArchived) "Unarchive" else "Archive") },
                     leadingIcon = {

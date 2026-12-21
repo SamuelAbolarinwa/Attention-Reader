@@ -1,8 +1,6 @@
 package com.kokoro.reader.audio
 
 import android.content.Context
-import android.content.Intent
-import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -12,10 +10,11 @@ import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.repository.DocumentRepository
+import com.kokoro.reader.document.ProsodyController
+import com.kokoro.reader.document.TextNormalizer
 import com.kokoro.reader.tts.KokoroEngine
 import com.kokoro.reader.tts.TimingExtractor
 import com.kokoro.reader.tts.TtsDiagnosticsTracker
-import com.kokoro.reader.util.SingleFlightExecutor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,27 +24,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Buffered PCM chunk produced by Phonon streaming inference and consumed by AudioTrack.
- */
 private data class BufferedPcmChunk(
     val segmentIndex: Int,
     val samples: FloatArray,
     val isPause: Boolean = false
 )
 
-/**
- * Maps a played hardware audio frame range [startFrame, endFrame) to a DocumentSegment.
- * Separates [spokenEndFrame] (actual speech) from trailing pause frames so word timing
- * never races ahead or stretches across silence.
- */
 private data class SegmentTimelineEntry(
     val segmentIndex: Int,
     val startFrame: Long,
@@ -56,9 +47,10 @@ private data class SegmentTimelineEntry(
 )
 
 /**
- * NarrationCoordinator is the authoritative central engine managing Phonon 31M streaming
- * text-to-speech, bounded adaptive PCM buffering (high/low watermarks), continuous MODE_STREAM
- * AudioTrack playback, sample-accurate timeline highlighting, 15-second seeking, and Media3 sync.
+ * Authoritative central narration engine managing Phonon streaming TTS, deterministic
+ * sentence-level pause/resume via [ResumeAnchor], non-blocking skipping of decorative/empty
+ * segments, last-intent-wins cancellation (never dropping intentional resumes), bounded PCM
+ * buffering, hardware-clock highlighting, 15-second seeking, and Media3 sync.
  */
 class NarrationCoordinator(
     private val context: Context,
@@ -73,27 +65,25 @@ class NarrationCoordinator(
         const val SAMPLE_RATE = 24000
         const val SEEK_DELTA_MS = 15000L
 
-        // Bounded adaptive buffer watermarks (at 24 kHz mono)
-        const val INITIAL_STARTUP_SAMPLES = SAMPLE_RATE            // 1.0s audio for fast warm start
-        const val LOW_WATERMARK_SAMPLES = SAMPLE_RATE * 3          // 3s low watermark
-        const val HIGH_WATERMARK_SAMPLES = SAMPLE_RATE * 30        // 30s high watermark
-        const val HIGH_SPEED_PREFILL_SAMPLES = SAMPLE_RATE * 12    // 12s prefill at >= 1.25x or after starvation
-
-        // Natural punctuation & paragraph pauses (audio timeline frames, overridden not stacked)
-        private const val SENTENCE_PAUSE_SAMPLES = (SAMPLE_RATE * 0.28).toInt()  // ~280ms
-        private const val PARAGRAPH_PAUSE_SAMPLES = (SAMPLE_RATE * 0.62).toInt() // ~620ms
+        const val INITIAL_STARTUP_SAMPLES = SAMPLE_RATE           // 1.0s warm startup
+        const val LOW_WATERMARK_SAMPLES = SAMPLE_RATE * 3         // 3s low watermark
+        const val HIGH_WATERMARK_SAMPLES = SAMPLE_RATE * 30       // 30s high watermark
+        const val HIGH_SPEED_PREFILL_SAMPLES = SAMPLE_RATE * 12   // 12s prefill at >= 1.25x or after underrun
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val singleFlight = SingleFlightExecutor()
 
-    // Monotonic session ID to invalidate obsolete streaming requests immediately
+    // Monotonic session ID: every play/pause/stop/seek immediately invalidates older workers
     private val sessionGenId = AtomicLong(0L)
 
-    // Authoritative document state
+    // Authoritative document & artwork state
     private var currentDocumentId: String = ""
     private var currentTitle: String = ""
     private var segments: List<TextSegment> = emptyList()
+
+    @Volatile
+    var currentCoverImagePath: String? = null
+        private set
 
     @Volatile
     var activeSegmentIndex: Int = 0
@@ -104,12 +94,23 @@ class NarrationCoordinator(
         private set
 
     @Volatile
+    var resumeAnchor: ResumeAnchor? = null
+        private set
+
+    @Volatile
     var currentVoice: KokoroVoice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID)
         private set
 
     @Volatile
     var currentSpeed: Float = 1.0f
         private set
+
+    @Volatile
+    var currentPitchSemitones: Float = 0f
+        private set
+
+    @Volatile
+    private var skipCitationsAndRefs: Boolean = false
 
     // Streaming PCM queue & watermarks
     private val pcmQueue = ConcurrentLinkedDeque<BufferedPcmChunk>()
@@ -122,17 +123,17 @@ class NarrationCoordinator(
     private val writtenFramesTotal = AtomicLong(0L)
 
     // Active coroutine jobs
+    private var launchJob: Job? = null
     private var producerJob: Job? = null
     private var consumerJob: Job? = null
     private var trackerJob: Job? = null
     private var seekDebounceJob: Job? = null
 
-    // Prefill & rapid seek state
     private val skipPrefillRequested = AtomicBoolean(false)
     @Volatile private var pendingSeekSegment: Int? = null
     @Volatile private var pendingStartWordOffsetChar: Int = 0
 
-    // Debug-only session summary metrics
+    // Debug-only session metrics
     private var sessionGeneratedSamples = 0L
     private var sessionSynthWallMs = 0L
     private var sessionMinLeadSec = Float.MAX_VALUE
@@ -188,6 +189,9 @@ class NarrationCoordinator(
     private val _progressFraction = MutableStateFlow(0f)
     val progressFraction: StateFlow<Float> = _progressFraction.asStateFlow()
 
+    private val _coverImagePath = MutableStateFlow<String?>(null)
+    val coverImagePath: StateFlow<String?> = _coverImagePath.asStateFlow()
+
     fun isDocumentActive(documentId: String): Boolean {
         val state = _playbackState.value
         return currentDocumentId == documentId &&
@@ -202,26 +206,49 @@ class NarrationCoordinator(
 
     init {
         playerEngine.onAudioFocusPaused = {
-            if (_playbackState.value is AudioPlaybackState.Playing) {
+            val s = _playbackState.value
+            if (s is AudioPlaybackState.Playing || s is AudioPlaybackState.Buffering || s is AudioPlaybackState.Preparing) {
                 pause()
+            }
+        }
+        scope.launch {
+            preferences.settingsFlow.collect { s ->
+                skipCitationsAndRefs = s.skipCitationsAndRefs
             }
         }
     }
 
-    /**
-     * Prepares a document for narration without blocking the UI thread.
-     */
+    private fun captureResumeAnchor(segmentIndex: Int, wordIndex: Int = 0) {
+        val seg = segments.getOrNull(segmentIndex)
+        resumeAnchor = ResumeAnchor(
+            documentId = currentDocumentId,
+            segmentIndex = segmentIndex.coerceIn(0, maxOf(0, segments.lastIndex)),
+            paragraphIndex = seg?.paragraphIndex ?: 0,
+            wordIndex = wordIndex.coerceAtLeast(0),
+            startCharOffset = seg?.startCharOffset ?: 0,
+            voiceId = currentVoice.id,
+            speed = currentSpeed,
+            pitchSemitones = currentPitchSemitones
+        )
+    }
+
     fun prepareDocument(
         documentId: String,
         title: String,
         documentSegments: List<TextSegment>,
         startIndex: Int = 0,
         voice: KokoroVoice = KokoroVoice.findById(KokoroVoice.DEFAULT_VOICE_ID),
-        speed: Float = 1.0f
+        speed: Float = 1.0f,
+        coverImagePath: String? = null
     ) {
         if (currentDocumentId == documentId && segments == documentSegments) {
+            if (coverImagePath != null) {
+                currentCoverImagePath = coverImagePath
+                _coverImagePath.value = coverImagePath
+            }
             activeSegmentIndex = startIndex.coerceIn(0, maxOf(0, segments.size - 1))
             _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
+            captureResumeAnchor(activeSegmentIndex, 0)
             return
         }
 
@@ -230,6 +257,8 @@ class NarrationCoordinator(
         _activeDocumentId.value = documentId
         currentTitle = title
         _documentTitle.value = title
+        currentCoverImagePath = coverImagePath
+        _coverImagePath.value = coverImagePath
         segments = documentSegments
         activeSegmentIndex = startIndex.coerceIn(0, maxOf(0, segments.size - 1))
         activeWordIndex = 0
@@ -241,12 +270,16 @@ class NarrationCoordinator(
 
         if (segments.isNotEmpty()) {
             _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
+            captureResumeAnchor(activeSegmentIndex, 0)
+        } else {
+            resumeAnchor = null
         }
     }
 
     /**
-     * Starts streaming narration from [startIndex] using single-flight protection so rapid
-     * button presses never spawn duplicate inference or playback sessions.
+     * Starts streaming narration from [startIndex] using last-intent-wins generation ownership.
+     * Unlike a guarded single-flight drop, an intentional Play/Resume immediately supersedes
+     * any winding-down session and is NEVER silently discarded.
      */
     fun play(startIndex: Int = activeSegmentIndex, wordIndex: Int = 0) {
         if (segments.isEmpty()) return
@@ -257,10 +290,19 @@ class NarrationCoordinator(
             (seg.wordTokens[wordIndex].startChar - seg.startCharOffset).coerceIn(0, seg.text.length)
         } else 0
         pendingStartWordOffsetChar = startChar
-        scope.launch {
-            singleFlight.executeGuarded("play_${currentDocumentId}_${targetIndex}_$wordIndex") {
-                startStreamingFrom(targetIndex, startChar)
-            }
+        captureResumeAnchor(targetIndex, wordIndex)
+
+        val myGen = sessionGenId.incrementAndGet()
+        isPlaybackPaused.set(false)
+        cancelActiveStreamWorkers()
+        playerEngine.stopStream()
+        pcmQueue.clear()
+        bufferedSamples.set(0L)
+        timeline.clear()
+        writtenFramesTotal.set(0L)
+
+        launchJob = scope.launch {
+            startStreamingFrom(targetIndex, startChar, myGen)
         }
     }
 
@@ -279,30 +321,39 @@ class NarrationCoordinator(
     }
 
     fun cancelPrefill() {
-        sessionGenId.incrementAndGet()
-        cancelActiveStreamWorkers()
-        _isBuffering.value = false
-        _playbackState.value = AudioPlaybackState.Paused(activeSegmentIndex, 0L, 0L)
+        pause()
     }
 
-    private suspend fun startStreamingFrom(startIndex: Int, startCharOffset: Int = 0) {
-        val myGen = sessionGenId.incrementAndGet()
-        cancelActiveStreamWorkers()
+    private suspend fun startStreamingFrom(startIndex: Int, startCharOffset: Int, myGen: Long) {
+        if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) return
+
+        // Skip leading unspeakable/decorative segments immediately
+        val speakableStart = NarrationResumeResolver.findNextSpeakableIndex(
+            segments = segments,
+            startIndex = startIndex,
+            skipNumericCitations = skipCitationsAndRefs
+        )
+        if (speakableStart == null) {
+            Log.i(TAG, "No speakable content remaining from segment $startIndex — marking completed.")
+            _isBuffering.value = false
+            releaseNarrationWakeLock()
+            _playbackState.value = AudioPlaybackState.Completed
+            return
+        }
+        val effectiveCharOffset = if (speakableStart == startIndex) startCharOffset else 0
+
         acquireNarrationWakeLock()
 
-        activeSegmentIndex = startIndex
+        activeSegmentIndex = speakableStart
         activeWordIndex = 0
+        captureResumeAnchor(speakableStart, 0)
         skipPrefillRequested.set(false)
-        _currentActiveSegment.value = segments.getOrNull(startIndex)
+        _currentActiveSegment.value = segments.getOrNull(speakableStart)
         _progressFraction.value = if (segments.isNotEmpty()) activeSegmentIndex.toFloat() / segments.size else 0f
-        onSegmentChanged?.invoke(startIndex)
+        onSegmentChanged?.invoke(speakableStart)
 
         isPlaybackPaused.set(false)
         producerFinished.set(false)
-        pcmQueue.clear()
-        bufferedSamples.set(0L)
-        timeline.clear()
-        writtenFramesTotal.set(0L)
         _currentPositionMs.value = 0L
         _bufferedDurationSec.value = 0f
 
@@ -319,17 +370,21 @@ class NarrationCoordinator(
             _isBuffering.value = true
             val app = context.applicationContext as? KokoroReaderApp
             val ok = app?.ensureTtsInitialized() ?: false
-            if (!ok || sessionGenId.get() != myGen) {
-                if (sessionGenId.get() == myGen) {
+            if (!ok || !NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) && !isPlaybackPaused.get()) {
                     _isBuffering.value = false
-                    _playbackState.value = AudioPlaybackState.Error("Voice engine failed to initialize.")
+                    releaseNarrationWakeLock()
+                    _playbackState.value = AudioPlaybackState.Error("Voice engine failed to initialize. Tap Play to retry.")
                 }
                 return
             }
         }
-        if (isPlaybackPaused.get() || sessionGenId.get() != myGen) return
+        if (isPlaybackPaused.get() || !NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) return
 
-        // 2. Start Media3 foreground service for reliable background & lock-screen playback
+        // Refresh preference once before synthesis starts
+        skipCitationsAndRefs = runCatching { preferences.settingsFlow.first().skipCitationsAndRefs }.getOrDefault(skipCitationsAndRefs)
+
+        // 2. Start Media3 foreground service
         ensureMediaServiceRunning()
 
         // 3. Enter Preparing state & start producer
@@ -348,11 +403,11 @@ class NarrationCoordinator(
         }
 
         producerJob = scope.launch(Dispatchers.Default) {
-            runStreamingProducer(startIndex, startCharOffset, myGen)
+            runStreamingProducer(speakableStart, effectiveCharOffset, myGen)
         }
 
         // 4. Wait until adaptive startup buffer is ready, Play Now is tapped, or producer finishes
-        while (sessionGenId.get() == myGen &&
+        while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) &&
             !isPlaybackPaused.get() &&
             !skipPrefillRequested.get() &&
             bufferedSamples.get() < targetPrefillSamples &&
@@ -371,25 +426,31 @@ class NarrationCoordinator(
             delay(30)
         }
 
-        if (sessionGenId.get() != myGen || isPlaybackPaused.get()) return
+        if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) || isPlaybackPaused.get()) return
 
         if (pcmQueue.isEmpty() && producerFinished.get()) {
             _isBuffering.value = false
-            _playbackState.value = AudioPlaybackState.Error("Failed to generate speech audio.")
+            releaseNarrationWakeLock()
+            if (_playbackState.value !is AudioPlaybackState.Error) {
+                _playbackState.value = AudioPlaybackState.Completed
+            }
             return
         }
 
-        // 5. Start continuous MODE_STREAM AudioTrack
+        // 5. Start fresh continuous MODE_STREAM AudioTrack
         val started = playerEngine.startStreamingSession(currentSpeed)
         if (!started) {
             _isBuffering.value = false
-            _playbackState.value = AudioPlaybackState.Error("Failed to initialize audio output.")
+            releaseNarrationWakeLock()
+            if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                _playbackState.value = AudioPlaybackState.Error("Failed to initialize audio output. Tap Play to retry.")
+            }
             return
         }
 
         val firstAudibleLatencyMs = SystemClock.elapsedRealtime() - playPressTimeMs
         TtsDiagnosticsTracker.recordTimeToFirstAudible(firstAudibleLatencyMs)
-        Log.i(TAG, "Playback started in ${firstAudibleLatencyMs}ms (buffered=${bufferedSamples.get()} samples)")
+        Log.i(TAG, "Playback started in ${firstAudibleLatencyMs}ms (seg=$speakableStart, buffered=${bufferedSamples.get()} samples)")
 
         _isBuffering.value = false
         _playbackState.value = AudioPlaybackState.Playing(
@@ -410,113 +471,139 @@ class NarrationCoordinator(
     private suspend fun runStreamingProducer(startIndex: Int, startCharOffset: Int, myGen: Long) {
         try {
             var segIdx = startIndex
-            while (segIdx < segments.size && sessionGenId.get() == myGen) {
-                // Respect bounded high watermark
-                while (sessionGenId.get() == myGen && bufferedSamples.get() >= HIGH_WATERMARK_SAMPLES) {
+            while (segIdx < segments.size && NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) &&
+                    bufferedSamples.get() >= HIGH_WATERMARK_SAMPLES
+                ) {
                     delay(80)
                 }
-                if (sessionGenId.get() != myGen) break
+                if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) break
 
                 val segment = segments[segIdx]
-                val rawSpeechText = if (segIdx == startIndex && startCharOffset > 0 && startCharOffset < segment.text.length) {
+                val sourceText = if (segIdx == startIndex && startCharOffset > 0 && startCharOffset < segment.text.length) {
                     segment.text.substring(startCharOffset).trim()
                 } else {
-                    segment.normalizedText.ifBlank { segment.text }
+                    segment.text
                 }
-                if (rawSpeechText.isNotBlank()) {
-                    var trailingSilenceSamples = 0
-                    var producedSamples = 0
-                    val synthStartMs = SystemClock.elapsedRealtime()
-                    var result = ttsEngine.streamGenerate(
-                        text = rawSpeechText,
-                        voice = currentVoice,
-                        speed = 1.0f
-                    ) { pcmFloat ->
-                        if (sessionGenId.get() != myGen) {
-                            return@streamGenerate false
-                        }
-                        if (pcmFloat.isNotEmpty()) {
-                            producedSamples += pcmFloat.size
-                            sessionGeneratedSamples += pcmFloat.size
-                            var chunkSilence = 0
-                            for (k in pcmFloat.size - 1 downTo 0) {
-                                if (kotlin.math.abs(pcmFloat[k]) < 0.008f) chunkSilence++ else break
-                            }
-                            trailingSilenceSamples = if (chunkSilence == pcmFloat.size) {
-                                trailingSilenceSamples + chunkSilence
-                            } else {
-                                chunkSilence
-                            }
-                            pcmQueue.addLast(BufferedPcmChunk(segIdx, pcmFloat, isPause = false))
-                            val totalBuffered = bufferedSamples.addAndGet(pcmFloat.size.toLong())
-                            _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
-                        }
-                        true
-                    }
-                    // Bounded single retry on transient failure or unexpected empty output
-                    if ((result.isFailure || producedSamples == 0) && sessionGenId.get() == myGen) {
-                        delay(120)
-                        if (sessionGenId.get() == myGen) {
-                            trailingSilenceSamples = 0
-                            producedSamples = 0
-                            result = ttsEngine.streamGenerate(
-                                text = rawSpeechText,
-                                voice = currentVoice,
-                                speed = 1.0f
-                            ) { pcmFloat ->
-                                if (sessionGenId.get() != myGen) return@streamGenerate false
-                                if (pcmFloat.isNotEmpty()) {
-                                    producedSamples += pcmFloat.size
-                                    sessionGeneratedSamples += pcmFloat.size
-                                    pcmQueue.addLast(BufferedPcmChunk(segIdx, pcmFloat, isPause = false))
-                                    val totalBuffered = bufferedSamples.addAndGet(pcmFloat.size.toLong())
-                                    _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
-                                }
-                                true
-                            }
-                        }
-                    }
-                    sessionSynthWallMs += (SystemClock.elapsedRealtime() - synthStartMs)
 
-                    if ((result.isFailure || producedSamples == 0) && sessionGenId.get() == myGen) {
-                        val msg = result.exceptionOrNull()?.message ?: "Empty speech output"
-                        Log.e(TAG, "Phonon synthesis failed on segment $segIdx: $msg")
-                        _isBuffering.value = false
-                        isPlaybackPaused.set(true)
-                        activeSegmentIndex = segIdx
-                        _playbackState.value = AudioPlaybackState.Error("Speech generation failed on passage ${segIdx + 1}. Tap Play to retry.")
-                        break
-                    }
+                // Always run speech normalizer (display text remains untouched)
+                val preparedText = TextNormalizer.normalize(sourceText, skipNumericCitations = skipCitationsAndRefs)
+                if (!TextNormalizer.isSpeakable(preparedText)) {
+                    // Purely decorative, bullet-only, four dots, or empty segment: advance cleanly
+                    pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(0), isPause = true))
+                    segIdx++
+                    continue
+                }
 
-                    // Top up natural punctuation/paragraph pause without stacking on Phonon's trailing silence
-                    if (sessionGenId.get() == myGen && segIdx + 1 < segments.size) {
-                        val nextSeg = segments[segIdx + 1]
-                        val targetPauseMs = com.kokoro.reader.document.ProsodyController.targetTrailingPauseMs(
-                            text = segment.text,
-                            isParagraphEnd = nextSeg.paragraphIndex > segment.paragraphIndex
-                        )
-                        val targetPause = ((SAMPLE_RATE * targetPauseMs) / 1000L).toInt()
-                        val topUp = (targetPause - trailingSilenceSamples).coerceAtLeast(0)
-                        if (topUp > 0) {
-                            pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(topUp), isPause = true))
-                            val totalBuffered = bufferedSamples.addAndGet(topUp.toLong())
-                            _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
+                var trailingSilenceSamples = 0
+                var producedSamples = 0
+                val synthStartMs = SystemClock.elapsedRealtime()
+                var result = ttsEngine.streamGenerate(
+                    text = preparedText,
+                    voice = currentVoice,
+                    speed = 1.0f
+                ) { pcmFloat ->
+                    if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                        return@streamGenerate false
+                    }
+                    if (pcmFloat.isNotEmpty()) {
+                        producedSamples += pcmFloat.size
+                        sessionGeneratedSamples += pcmFloat.size
+                        var chunkSilence = 0
+                        for (k in pcmFloat.size - 1 downTo 0) {
+                            if (kotlin.math.abs(pcmFloat[k]) < 0.008f) chunkSilence++ else break
+                        }
+                        trailingSilenceSamples = if (chunkSilence == pcmFloat.size) {
+                            trailingSilenceSamples + chunkSilence
                         } else {
-                            pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(0), isPause = true))
+                            chunkSilence
                         }
-                    } else if (sessionGenId.get() == myGen) {
+                        pcmQueue.addLast(BufferedPcmChunk(segIdx, pcmFloat, isPause = false))
+                        val totalBuffered = bufferedSamples.addAndGet(pcmFloat.size.toLong())
+                        _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
+                    }
+                    true
+                }
+
+                // Single bounded retry for meaningful content that returned failure or zero samples
+                if ((result.isFailure || producedSamples == 0) &&
+                    NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())
+                ) {
+                    delay(120)
+                    if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                        trailingSilenceSamples = 0
+                        producedSamples = 0
+                        result = ttsEngine.streamGenerate(
+                            text = preparedText,
+                            voice = currentVoice,
+                            speed = 1.0f
+                        ) { pcmFloat ->
+                            if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
+                                return@streamGenerate false
+                            }
+                            if (pcmFloat.isNotEmpty()) {
+                                producedSamples += pcmFloat.size
+                                sessionGeneratedSamples += pcmFloat.size
+                                pcmQueue.addLast(BufferedPcmChunk(segIdx, pcmFloat, isPause = false))
+                                val totalBuffered = bufferedSamples.addAndGet(pcmFloat.size.toLong())
+                                _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
+                            }
+                            true
+                        }
+                    }
+                }
+                sessionSynthWallMs += (SystemClock.elapsedRealtime() - synthStartMs)
+
+                if ((result.isFailure || producedSamples == 0) &&
+                    NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())
+                ) {
+                    val msg = result.exceptionOrNull()?.message ?: "Empty speech output"
+                    Log.e(TAG, "Phonon synthesis failed on segment $segIdx: $msg")
+                    // Only treat as hard error if the text contains meaningful multi-char words
+                    val alphaCount = preparedText.count { it.isLetterOrDigit() }
+                    if (alphaCount < 3) {
+                        Log.w(TAG, "Skipping short unsupported token segment $segIdx")
+                        pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(0), isPause = true))
+                        segIdx++
+                        continue
+                    }
+                    _isBuffering.value = false
+                    isPlaybackPaused.set(true)
+                    captureResumeAnchor(segIdx, 0)
+                    activeSegmentIndex = segIdx
+                    releaseNarrationWakeLock()
+                    _playbackState.value = AudioPlaybackState.Error("Speech generation failed on passage ${segIdx + 1}. Tap Play to retry.")
+                    break
+                }
+
+                // Structural & punctuation-aware pause top-up without stacking model silence
+                if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) && segIdx + 1 < segments.size) {
+                    val nextSeg = segments[segIdx + 1]
+                    val targetPauseMs = ProsodyController.targetTrailingPauseMs(
+                        text = segment.text,
+                        isParagraphEnd = nextSeg.paragraphIndex > segment.paragraphIndex,
+                        isHeading = segment.isHeading,
+                        isListItem = segment.isListItem
+                    )
+                    val targetPause = ((SAMPLE_RATE * targetPauseMs) / 1000L).toInt()
+                    val topUp = (targetPause - trailingSilenceSamples).coerceAtLeast(0)
+                    if (topUp > 0) {
+                        pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(topUp), isPause = true))
+                        val totalBuffered = bufferedSamples.addAndGet(topUp.toLong())
+                        _bufferedDurationSec.value = totalBuffered.toFloat() / SAMPLE_RATE
+                    } else {
                         pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(0), isPause = true))
                     }
-                } else if (sessionGenId.get() == myGen) {
+                } else if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
                     pcmQueue.addLast(BufferedPcmChunk(segIdx, FloatArray(0), isPause = true))
                 }
 
                 segIdx++
             }
         } catch (_: CancellationException) {
-            // Expected on seek/stop
+            // Expected on pause/seek/stop — never report as error
         } finally {
-            if (sessionGenId.get() == myGen) {
+            if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
                 producerFinished.set(true)
             }
         }
@@ -527,62 +614,56 @@ class NarrationCoordinator(
         var currentSegStartFrame = 0L
 
         try {
-            while (sessionGenId.get() == myGen) {
+            while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
                 if (isPlaybackPaused.get()) {
-                    delay(50)
+                    delay(40)
                     continue
                 }
 
                 val chunk = pcmQueue.pollFirst()
                 if (chunk == null) {
                     if (producerFinished.get()) {
-                        // All audio written; wait for AudioTrack hardware head to finish playing.
-                        // Never mark Completed if paused while draining!
                         val totalFrames = writtenFramesTotal.get()
-                        while (sessionGenId.get() == myGen &&
+                        while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) &&
+                            !isPlaybackPaused.get() &&
                             playerEngine.getStreamPlaybackHeadFrames() < totalFrames - 240
                         ) {
-                            if (isPlaybackPaused.get()) {
-                                delay(50)
-                                continue
-                            }
                             delay(50)
                         }
-                        if (sessionGenId.get() == myGen && !isPlaybackPaused.get()) {
-                            Log.i(TAG, "Document narration completed ($totalFrames frames played).")
-                            logSessionSummary("completed")
-                            playerEngine.stopStream()
-                            releaseNarrationWakeLock()
-                            _isBuffering.value = false
-                            _playbackState.value = AudioPlaybackState.Completed
-                            persistReadingProgress(segments.lastIndex, 0)
+                        if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) && !isPlaybackPaused.get()) {
+                            if (_playbackState.value !is AudioPlaybackState.Error) {
+                                Log.i(TAG, "Document narration completed ($totalFrames frames played).")
+                                logSessionSummary("completed")
+                                playerEngine.stopStream()
+                                releaseNarrationWakeLock()
+                                _isBuffering.value = false
+                                _playbackState.value = AudioPlaybackState.Completed
+                                persistReadingProgress(segments.lastIndex, 0)
+                            }
                         }
                         break
                     } else {
                         val hwBufferedFrames = (writtenFramesTotal.get() - playerEngine.getStreamPlaybackHeadFrames()).coerceAtLeast(0L)
                         if (hwBufferedFrames > 960L) {
-                            // AudioTrack hardware ring buffer still has >40ms of audio playing smoothly;
-                            // wait briefly for producer without falsely triggering Buffering state.
                             delay(25)
                             continue
                         }
-                        // True underrun: both pcmQueue and AudioTrack hardware buffer are exhausted
                         val underruns = playerEngine.getStreamUnderrunCount()
                         if (!_isBuffering.value) {
                             sessionUnderruns++
                             sessionBufferingReasons.add("underrun@${currentSpeed}x_seg$activeSegmentIndex")
-                            Log.w(TAG, "True buffer underrun at segment $activeSegmentIndex (hwFrames=$hwBufferedFrames, audioTrackUnderruns=$underruns) — buffering narration…")
+                            Log.w(TAG, "True buffer underrun at segment $activeSegmentIndex (hwFrames=$hwBufferedFrames, underruns=$underruns)")
                             _isBuffering.value = true
                             _playbackState.value = AudioPlaybackState.Buffering("Buffering narration…")
                         }
-                        while (sessionGenId.get() == myGen &&
+                        while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) &&
                             !isPlaybackPaused.get() &&
                             !producerFinished.get() &&
                             bufferedSamples.get() < minOf(LOW_WATERMARK_SAMPLES, INITIAL_STARTUP_SAMPLES)
                         ) {
                             delay(30)
                         }
-                        if (sessionGenId.get() == myGen && !isPlaybackPaused.get()) {
+                        if (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) && !isPlaybackPaused.get()) {
                             _isBuffering.value = false
                             _playbackState.value = AudioPlaybackState.Playing(
                                 segmentIndex = activeSegmentIndex,
@@ -597,25 +678,18 @@ class NarrationCoordinator(
                 val remaining = bufferedSamples.addAndGet(-chunk.samples.size.toLong()).coerceAtLeast(0L)
                 _bufferedDurationSec.value = remaining.toFloat() / SAMPLE_RATE
 
-                // Write all samples to AudioTrack, retrying short/zero writes before advancing frame accounting
                 var writtenTotal = 0
                 if (chunk.samples.isNotEmpty()) {
                     var offset = 0
-                    while (offset < chunk.samples.size && sessionGenId.get() == myGen) {
-                        if (isPlaybackPaused.get()) {
-                            delay(40)
-                            continue
-                        }
+                    while (offset < chunk.samples.size &&
+                        NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) &&
+                        !isPlaybackPaused.get()
+                    ) {
                         val slice = if (offset == 0) chunk.samples else chunk.samples.copyOfRange(offset, chunk.samples.size)
-                        val writeStartMs = SystemClock.elapsedRealtime()
                         val written = playerEngine.writeStreamFloatPcm(slice)
-                        val writeLatencyMs = SystemClock.elapsedRealtime() - writeStartMs
                         if (written > 0) {
                             offset += written
                             writtenTotal += written
-                            if (written < slice.size) {
-                                Log.w(TAG, "Partial write: $written / ${slice.size} samples (latency=${writeLatencyMs}ms) — retrying remainder")
-                            }
                         } else if (written == 0) {
                             delay(10)
                         } else {
@@ -624,17 +698,15 @@ class NarrationCoordinator(
                         }
                     }
                 }
-                if (sessionGenId.get() != myGen) break
+                if (!NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get()) || isPlaybackPaused.get()) break
 
-                // Update segment frame timeline strictly with actually accepted frames
                 val startFrame = writtenFramesTotal.get()
                 val endFrame = startFrame + writtenTotal
                 if (chunk.segmentIndex != currentTrackingSeg) {
                     if (currentTrackingSeg != -1) {
                         val prevIdx = timeline.indexOfLast { it.segmentIndex == currentTrackingSeg }
                         if (prevIdx >= 0) {
-                            val prev = timeline[prevIdx]
-                            timeline[prevIdx] = prev.copy(isSpokenComplete = true)
+                            timeline[prevIdx] = timeline[prevIdx].copy(isSpokenComplete = true)
                         }
                     }
                     currentTrackingSeg = chunk.segmentIndex
@@ -661,13 +733,13 @@ class NarrationCoordinator(
                 writtenFramesTotal.set(endFrame)
             }
         } catch (_: CancellationException) {
-            // Expected on stop/seek
+            // Expected on pause/seek/stop
         }
     }
 
     private suspend fun runPlaybackTracker(myGen: Long) {
         try {
-            while (sessionGenId.get() == myGen) {
+            while (NarrationResumeResolver.isCurrentGeneration(myGen, sessionGenId.get())) {
                 if (!isPlaybackPaused.get() && !_isBuffering.value) {
                     val leadSec = bufferedSamples.get().toFloat() / SAMPLE_RATE / currentSpeed.coerceAtLeast(0.5f)
                     if (leadSec < sessionMinLeadSec) sessionMinLeadSec = leadSec
@@ -680,6 +752,7 @@ class NarrationCoordinator(
                         if (entry.segmentIndex != activeSegmentIndex) {
                             activeSegmentIndex = entry.segmentIndex
                             activeWordIndex = -1
+                            captureResumeAnchor(activeSegmentIndex, 0)
                             _progressFraction.value = if (segments.isNotEmpty()) activeSegmentIndex.toFloat() / segments.size else 0f
                             _currentActiveSegment.value = segments.getOrNull(activeSegmentIndex)
                             onSegmentChanged?.invoke(activeSegmentIndex)
@@ -700,76 +773,97 @@ class NarrationCoordinator(
                             val timings = TimingExtractor.computeWordTimings(seg.wordTokens, entry.spokenDurationMs)
                             activeWordIndex = TimingExtractor.findActiveWordIndex(timings, boundedSpokenPosMs)
                         } else {
-                            // Reliable sentence fallback while segment is still streaming
                             activeWordIndex = -1
                         }
                     }
                 }
-                delay(30) // ~33Hz smooth UI highlight sync locked to presented audio clock
+                delay(30)
             }
         } catch (_: CancellationException) {
             // Expected
         }
     }
 
+    /**
+     * Deterministic pause: captures the audible playback position into [resumeAnchor],
+     * invalidates in-flight workers, stops AudioTrack cleanly, and transitions immediately
+     * to [AudioPlaybackState.Paused] without losing reading position.
+     */
     fun pause() {
         val state = _playbackState.value
-        if (state !is AudioPlaybackState.Playing && state !is AudioPlaybackState.Buffering && state !is AudioPlaybackState.Preparing) {
+        if (state !is AudioPlaybackState.Playing &&
+            state !is AudioPlaybackState.Buffering &&
+            state !is AudioPlaybackState.Preparing &&
+            state !is AudioPlaybackState.LoadingModel
+        ) {
             return
         }
+
+        // Capture audible head position before tearing down the stream
+        val savedSegment = activeSegmentIndex.coerceIn(0, maxOf(0, segments.lastIndex))
+        captureResumeAnchor(savedSegment, 0)
+
         isPlaybackPaused.set(true)
-        playerEngine.pauseStream()
+        sessionGenId.incrementAndGet()
+        cancelActiveStreamWorkers()
+        playerEngine.stopStream()
+        pcmQueue.clear()
+        bufferedSamples.set(0L)
+        timeline.clear()
+        writtenFramesTotal.set(0L)
         releaseNarrationWakeLock()
+
         _isBuffering.value = false
-        val currentEntry = timeline.lastOrNull { it.segmentIndex == activeSegmentIndex }
+        _bufferedDurationSec.value = 0f
+        _currentPositionMs.value = 0L
         _playbackState.value = AudioPlaybackState.Paused(
-            segmentIndex = activeSegmentIndex,
-            positionMs = _currentPositionMs.value,
-            totalDurationMs = currentEntry?.spokenDurationMs ?: 0L
+            segmentIndex = savedSegment,
+            positionMs = 0L,
+            totalDurationMs = 0L
         )
-        persistReadingProgress(activeSegmentIndex, activeWordIndex)
+        persistReadingProgress(savedSegment, 0)
         logSessionSummary("pause")
-        Log.i(TAG, "Paused at segment $activeSegmentIndex (buffered audio preserved)")
+        Log.i(TAG, "Paused deterministically at segment $savedSegment (ResumeAnchor saved)")
     }
 
+    /**
+     * Deterministic sentence-level resume: resolves [resumeAnchor] and restarts through
+     * the exact same proven [play] mechanism used by long-press — never relying on a paused
+     * AudioTrack or stale coroutine worker remaining recoverable.
+     */
     fun resume() {
-        val state = _playbackState.value
-        if (state is AudioPlaybackState.Paused) {
-            isPlaybackPaused.set(false)
-            acquireNarrationWakeLock()
-            val consumerAlive = consumerJob?.isActive == true
-            val trackerAlive = trackerJob?.isActive == true
-            if (consumerAlive && trackerAlive && playerEngine.resumeStream()) {
-                val currentEntry = timeline.lastOrNull { it.segmentIndex == activeSegmentIndex }
-                _playbackState.value = AudioPlaybackState.Playing(
-                    segmentIndex = activeSegmentIndex,
-                    positionMs = _currentPositionMs.value,
-                    totalDurationMs = currentEntry?.spokenDurationMs ?: 0L
-                )
-                Log.i(TAG, "Resumed at segment $activeSegmentIndex without regeneration")
-            } else {
-                Log.i(TAG, "Reconstructing queue on resume at segment $activeSegmentIndex (consumerAlive=$consumerAlive)")
-                play(activeSegmentIndex)
-            }
+        if (segments.isEmpty()) return
+        val resolvedIndex = if (_playbackState.value is AudioPlaybackState.Completed) {
+            0
         } else {
-            play(activeSegmentIndex)
+            NarrationResumeResolver.resolveResumeIndex(
+                anchor = resumeAnchor,
+                fallbackIndex = activeSegmentIndex,
+                segments = segments
+            )
         }
+        Log.i(TAG, "Resuming deterministically from sentence segment $resolvedIndex")
+        play(resolvedIndex, wordIndex = 0)
     }
 
     fun togglePlayPause() {
         when (_playbackState.value) {
             is AudioPlaybackState.LoadingModel,
-            is AudioPlaybackState.Preparing -> pause()
+            is AudioPlaybackState.Preparing,
             is AudioPlaybackState.Playing,
             is AudioPlaybackState.Buffering -> pause()
-            is AudioPlaybackState.Paused -> resume()
-            else -> play(activeSegmentIndex)
+            is AudioPlaybackState.Paused,
+            is AudioPlaybackState.Error,
+            is AudioPlaybackState.Stopped,
+            is AudioPlaybackState.Idle,
+            is AudioPlaybackState.Completed -> resume()
         }
     }
 
     fun stop() {
         logSessionSummary("stop")
         sessionGenId.incrementAndGet()
+        isPlaybackPaused.set(true)
         cancelActiveStreamWorkers()
         playerEngine.stopStream()
         playerEngine.stop()
@@ -791,7 +885,8 @@ class NarrationCoordinator(
         sessionSeeks++
         val shouldResume = _playbackState.value is AudioPlaybackState.Playing ||
             _playbackState.value is AudioPlaybackState.Buffering ||
-            _playbackState.value is AudioPlaybackState.Preparing
+            _playbackState.value is AudioPlaybackState.Preparing ||
+            _playbackState.value is AudioPlaybackState.LoadingModel
         pendingSeekSegment = null
         seekDebounceJob?.cancel()
         Log.i(TAG, "Seeking to segment $targetIndex (resume=$shouldResume)")
@@ -799,6 +894,7 @@ class NarrationCoordinator(
             play(targetIndex)
         } else {
             sessionGenId.incrementAndGet()
+            isPlaybackPaused.set(true)
             cancelActiveStreamWorkers()
             playerEngine.stopStream()
             pcmQueue.clear()
@@ -807,6 +903,7 @@ class NarrationCoordinator(
             writtenFramesTotal.set(0L)
             activeSegmentIndex = targetIndex
             activeWordIndex = 0
+            captureResumeAnchor(targetIndex, 0)
             _currentPositionMs.value = 0L
             _progressFraction.value = targetIndex.toFloat() / segments.size
             _currentActiveSegment.value = segments.getOrNull(targetIndex)
@@ -855,16 +952,17 @@ class NarrationCoordinator(
             idx.coerceAtMost(segments.lastIndex)
         }
 
-        // Accumulate rapid taps from pending target and execute only the latest target
         pendingSeekSegment = targetIndex
         activeSegmentIndex = targetIndex
+        captureResumeAnchor(targetIndex, 0)
         _currentActiveSegment.value = segments.getOrNull(targetIndex)
         _progressFraction.value = targetIndex.toFloat() / segments.size
         onSegmentChanged?.invoke(targetIndex)
 
         val shouldResume = _playbackState.value is AudioPlaybackState.Playing ||
             _playbackState.value is AudioPlaybackState.Buffering ||
-            _playbackState.value is AudioPlaybackState.Preparing
+            _playbackState.value is AudioPlaybackState.Preparing ||
+            _playbackState.value is AudioPlaybackState.LoadingModel
         seekDebounceJob?.cancel()
         seekDebounceJob = scope.launch {
             delay(160)
@@ -910,18 +1008,16 @@ class NarrationCoordinator(
         }
     }
 
-    @Volatile
-    var currentPitchSemitones: Float = 0f
-        private set
-
     fun setSpeed(speed: Float) {
         currentSpeed = speed
         playerEngine.setStreamSpeed(speed)
+        captureResumeAnchor(activeSegmentIndex, activeWordIndex)
     }
 
     fun setPitchSemitones(semitones: Float) {
         currentPitchSemitones = semitones.coerceIn(-3f, 2f)
         playerEngine.setStreamPitchSemitones(currentPitchSemitones)
+        captureResumeAnchor(activeSegmentIndex, activeWordIndex)
     }
 
     fun setVoice(voice: KokoroVoice, pitchSemitones: Float = currentPitchSemitones) {
@@ -942,6 +1038,7 @@ class NarrationCoordinator(
             bufferedSamples.set(0L)
             timeline.clear()
             writtenFramesTotal.set(0L)
+            captureResumeAnchor(activeSegmentIndex, 0)
         }
     }
 
@@ -956,9 +1053,11 @@ class NarrationCoordinator(
     }
 
     private fun cancelActiveStreamWorkers() {
+        launchJob?.cancel()
         producerJob?.cancel()
         consumerJob?.cancel()
         trackerJob?.cancel()
+        launchJob = null
         producerJob = null
         consumerJob = null
         trackerJob = null

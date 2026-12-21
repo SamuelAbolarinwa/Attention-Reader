@@ -9,7 +9,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -159,13 +162,64 @@ fun KokoroAppNavHost(
         }
     }
 
-    // Handle incoming shared text
+    // Handle incoming shared text / links (Chrome -> Share -> Attention Reader)
+    var pendingSharedAmbiguous by remember { mutableStateOf<com.kokoro.reader.web.SharedContentAnalysis?>(null) }
+    var pendingSharedUrl by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(incomingText) {
         incomingText?.let { text ->
-            textInputViewModel.onTextChanged(text)
-            currentScreen = Screen.TextInput
+            val analysis = com.kokoro.reader.web.WebUrlSafety.extractUrlFromSharedText(text)
+            when {
+                analysis.isAmbiguous -> {
+                    pendingSharedAmbiguous = analysis
+                }
+                analysis.extractedUrl != null -> {
+                    pendingSharedUrl = analysis.extractedUrl
+                    currentScreen = Screen.Library
+                }
+                else -> {
+                    textInputViewModel.onTextChanged(text)
+                    currentScreen = Screen.TextInput
+                }
+            }
             onClearIncomingIntent()
         }
+    }
+
+    LaunchedEffect(pendingSharedUrl) {
+        val url = pendingSharedUrl ?: return@LaunchedEffect
+        libraryViewModel.openWebImportDialog(url)
+        pendingSharedUrl = null
+    }
+
+    pendingSharedAmbiguous?.let { ambiguous ->
+        AlertDialog(
+            onDismissRequest = { pendingSharedAmbiguous = null },
+            title = { Text("Import shared content") },
+            text = { Text("This share contains both a link and article text. Which would you like to import?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val url = ambiguous.extractedUrl
+                    pendingSharedAmbiguous = null
+                    if (url != null) {
+                        currentScreen = Screen.Library
+                        libraryViewModel.openWebImportDialog(url)
+                    }
+                }) {
+                    Text("Import link")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    val prose = ambiguous.rawText
+                    pendingSharedAmbiguous = null
+                    textInputViewModel.onTextChanged(prose)
+                    currentScreen = Screen.TextInput
+                }) {
+                    Text("Import text")
+                }
+            }
+        )
     }
 
     if (currentScreen !is Screen.Library) {

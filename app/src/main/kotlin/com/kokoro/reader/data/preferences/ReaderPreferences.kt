@@ -41,7 +41,8 @@ data class ReaderSettings(
     val voicePitchSemitones: Map<String, Float> = emptyMap(),
     val keepScreenOnReading: Boolean = false,
     val keepScreenOnPocketMode: Boolean = true,
-    val dimPocketMode: Boolean = true
+    val dimPocketMode: Boolean = true,
+    val skipCitationsAndRefs: Boolean = false
 ) {
     fun pitchForVoice(voiceId: String): Float =
         voicePitchSemitones[voiceId] ?: 0f
@@ -73,6 +74,7 @@ class ReaderPreferences(private val context: Context) {
         val KEEP_SCREEN_ON_READING = booleanPreferencesKey("keep_screen_on_reading")
         val KEEP_SCREEN_ON_POCKET = booleanPreferencesKey("keep_screen_on_pocket")
         val DIM_POCKET_MODE = booleanPreferencesKey("dim_pocket_mode")
+        val SKIP_CITATIONS_REFS = booleanPreferencesKey("skip_citations_and_refs")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
@@ -100,7 +102,8 @@ class ReaderPreferences(private val context: Context) {
             voicePitchSemitones = parsePitchMap(prefs[Keys.VOICE_PITCH_MAP]),
             keepScreenOnReading = prefs[Keys.KEEP_SCREEN_ON_READING] ?: false,
             keepScreenOnPocketMode = prefs[Keys.KEEP_SCREEN_ON_POCKET] ?: true,
-            dimPocketMode = prefs[Keys.DIM_POCKET_MODE] ?: true
+            dimPocketMode = prefs[Keys.DIM_POCKET_MODE] ?: true,
+            skipCitationsAndRefs = prefs[Keys.SKIP_CITATIONS_REFS] ?: false
         )
     }
 
@@ -238,5 +241,9 @@ class ReaderPreferences(private val context: Context) {
 
     suspend fun updateDimPocketMode(enabled: Boolean) {
         context.dataStore.edit { it[Keys.DIM_POCKET_MODE] = enabled }
+    }
+
+    suspend fun updateSkipCitationsAndRefs(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SKIP_CITATIONS_REFS] = enabled }
     }
 }

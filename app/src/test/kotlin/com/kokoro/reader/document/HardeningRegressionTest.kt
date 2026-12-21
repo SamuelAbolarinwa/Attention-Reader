@@ -79,8 +79,8 @@ class HardeningRegressionTest {
     @Test
     fun prosodyControllerTunesPausesAndProtectsTechnicalColons() {
         assertEquals(720L, ProsodyController.targetTrailingPauseMs("Chapter 1", isHeading = true))
-        assertEquals(620L, ProsodyController.targetTrailingPauseMs("End of paragraph.", isParagraphEnd = true))
-        assertEquals(400L, ProsodyController.targetTrailingPauseMs("Is this ready?"))
+        assertEquals(600L, ProsodyController.targetTrailingPauseMs("End of paragraph.", isParagraphEnd = true))
+        assertEquals(380L, ProsodyController.targetTrailingPauseMs("Is this ready?"))
         assertEquals(280L, ProsodyController.targetTrailingPauseMs("Meet at 10:30"))
         assertEquals(280L, ProsodyController.targetTrailingPauseMs("Aspect ratio 3:2"))
         assertEquals(280L, ProsodyController.targetTrailingPauseMs("Visit https://example.com"))

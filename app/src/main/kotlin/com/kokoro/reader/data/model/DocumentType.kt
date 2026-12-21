@@ -4,5 +4,6 @@ enum class DocumentType {
     PDF,
     DOCX,
     EPUB,
+    WEB,
     TEXT
 }

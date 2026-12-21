@@ -16,6 +16,7 @@ datastore = "1.1.1"
 media3 = "1.4.0"
 pdfbox = "2.0.27.0"
 sherpaOnnx = "1.10.30"
+jsoup = "1.18.3"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidxCore" }
@@ -47,6 +48,7 @@ androidx-media3-ui = { module = "androidx.media3:media3-ui", version.ref = "medi
 
 # Document Parsing
 pdfbox-android = { module = "com.tom-roush:pdfbox-android", version.ref = "pdfbox" }
+jsoup = { module = "org.jsoup:jsoup", version.ref = "jsoup" }
 
 # Sherpa-ONNX
 sherpa-onnx = { module = "com.k2fsa.sherpa.onnx:sherpa-onnx", version.ref = "sherpaOnnx" }

@@ -27,7 +27,7 @@ class AudioCacheManager(
         segmentIndex: Int,
         text: String,
         voiceId: String,
-        modelVersion: String = "phonon13m_q8_v1"
+        modelVersion: String = "phonon13m_q8_v2"
     ): String {
         val hash = hashText(text)
         return "${documentId}_${segmentIndex}_${hash}_${voiceId}_${modelVersion}"

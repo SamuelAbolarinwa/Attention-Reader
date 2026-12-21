@@ -158,7 +158,8 @@ class ReaderViewModel(
                 documentSegments = segments,
                 startIndex = initialIndex,
                 voice = voice,
-                speed = speed
+                speed = speed,
+                coverImagePath = doc.coverImagePath
             )
 
             documentRepository.getBookmarksForDocumentFlow(documentId).collect { marks ->

@@ -21,7 +21,10 @@ data class TextSegment(
     val wordTokens: List<WordToken>,
     val blockId: String? = null,
     val pageIndex: Int = 0,
-    val rects: List<NormalizedRect> = emptyList()
+    val rects: List<NormalizedRect> = emptyList(),
+    val blockType: BlockType = BlockType.PARAGRAPH,
+    val isHeading: Boolean = false,
+    val isListItem: Boolean = false
 ) {
     val wordCount: Int get() = wordTokens.size
 

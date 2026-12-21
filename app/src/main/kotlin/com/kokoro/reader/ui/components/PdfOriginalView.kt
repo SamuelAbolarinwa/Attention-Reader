@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -51,9 +52,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Renders original PDF pages using Android's PdfRenderer with bounded LRU bitmap caching,
- * viewport-aware pinch/double-tap zoom, manual scroll suspension, Return-to-reading sync,
- * and synchronized highlight overlays.
+ * Renders original PDF pages using Android's PdfRenderer with:
+ * - Strict viewport clipping (.clipToBounds on non-transformed parent) so zoomed/panned PDF
+ *   content can NEVER bleed behind the status bar, toolbar, playback bar, or navigation bar.
+ * - Bounded LRU bitmap caching.
+ * - Viewport-aware pinch/double-tap zoom with pan preservation.
+ * - Return-to-reading sync directly to active page and horizontal/vertical rect position.
  */
 @Composable
 fun PdfOriginalView(
@@ -63,9 +67,12 @@ fun PdfOriginalView(
     highlightColorName: String = "BLUE",
     autoScrollEnabled: Boolean,
     returnSignal: Int = 0,
+    topContentPaddingDp: Float = 8f,
+    bottomContentPaddingDp: Float = 16f,
     onSurfaceTap: () -> Unit,
     onManualScrollAway: () -> Unit = {},
     onActivePageOffScreenChanged: (Boolean) -> Unit = {},
+    onActiveDirectionChanged: (isBelowViewport: Boolean) -> Unit = {},
     onLongPressPage: (pageIndex: Int, normX: Float, normY: Float) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
@@ -105,22 +112,34 @@ fun PdfOriginalView(
 
     val listState = rememberLazyListState()
 
-    // Scroll to active page when auto-follow is enabled or Return to Reading is tapped
+    // Scroll to active page & gently reveal target rect horizontally/vertically while preserving zoom
     LaunchedEffect(activePageIndex, autoScrollEnabled, returnSignal) {
         if ((autoScrollEnabled || returnSignal > 0) && activePageIndex in 0 until pageCount) {
             isProgrammaticScroll = true
             try {
-                if (returnSignal > 0) {
+                val targetRect = activeRects.firstOrNull()
+                if (returnSignal > 0 && zoomScale > 1.05f && containerSize.width > 0 && targetRect != null) {
+                    val centerNormX = ((targetRect.left + targetRect.right) * 0.5f).coerceIn(0f, 1f)
+                    val desiredShiftX = (0.5f - centerNormX) * containerSize.width * zoomScale
+                    val maxX = ((containerSize.width * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+                    val maxY = ((containerSize.height * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
+                    panOffset = Offset(
+                        x = desiredShiftX.coerceIn(-maxX, maxX),
+                        y = panOffset.y.coerceIn(-maxY, maxY)
+                    )
+                } else if (returnSignal > 0 && zoomScale <= 1.05f) {
                     panOffset = Offset.Zero
                 }
-                listState.animateScrollToItem(activePageIndex)
+                val itemOffset = if (targetRect != null && containerSize.height > 0) {
+                    -(containerSize.height * (targetRect.top - 0.25f).coerceAtLeast(0f)).toInt()
+                } else 0
+                listState.animateScrollToItem(activePageIndex, scrollOffset = itemOffset.coerceAtMost(0))
             } finally {
                 isProgrammaticScroll = false
             }
         }
     }
 
-    // Track manual scroll suspension & off-screen visibility for Return to Reading button
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }
             .distinctUntilChanged()
@@ -134,15 +153,18 @@ fun PdfOriginalView(
     LaunchedEffect(listState, activePageIndex) {
         snapshotFlow {
             val vis = listState.layoutInfo.visibleItemsInfo
-            vis.none { it.index == activePageIndex }
-        }.distinctUntilChanged().collect { offScreen ->
+            val firstVis = vis.firstOrNull()?.index ?: 0
+            val offScreen = vis.none { it.index == activePageIndex }
+            offScreen to (activePageIndex >= firstVis)
+        }.distinctUntilChanged().collect { (offScreen, isBelow) ->
             onActivePageOffScreenChanged(offScreen)
+            onActiveDirectionChanged(isBelow)
         }
     }
 
     val renderer = rendererHolder.second
     if (renderer == null || pageCount == 0) {
-        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(modifier = modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
             Text(
                 text = "Original PDF layout unavailable for this document.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -151,9 +173,12 @@ fun PdfOriginalView(
         return
     }
 
+    // Non-transformed clipped viewport: guarantees scaled/translated PDF pages cannot bleed out
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .clipToBounds()
             .onSizeChanged { containerSize = it }
             .pointerInput(Unit) {
                 detectTapGestures(
@@ -175,7 +200,8 @@ fun PdfOriginalView(
                         val event = awaitPointerEvent()
                         val zoomChange = event.calculateZoom()
                         val panChange = event.calculatePan()
-                        if (zoomChange != 1f || zoomScale > 1.02f) {
+                        val pointerCount = event.changes.count { it.pressed }
+                        if (pointerCount >= 2 || zoomChange != 1f || zoomScale > 1.02f) {
                             val newScale = (zoomScale * zoomChange).coerceIn(1f, 3.2f)
                             zoomScale = newScale
                             if (newScale > 1.02f) {
@@ -194,28 +220,41 @@ fun PdfOriginalView(
                 }
             }
     ) {
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(top = 64.dp, bottom = 140.dp, start = 8.dp, end = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
                 .graphicsLayer(
                     scaleX = zoomScale,
                     scaleY = zoomScale,
                     translationX = panOffset.x,
-                    translationY = panOffset.y
+                    translationY = panOffset.y,
+                    clip = true
                 )
         ) {
-            items(pageCount, key = { it }) { pageIndex ->
-                PdfPageItem(
-                    renderer = renderer,
-                    pageIndex = pageIndex,
-                    bitmapCache = bitmapCache,
-                    highlightRects = if (pageIndex == activePageIndex) activeRects else emptyList(),
-                    highlightColor = getHighlightColor(highlightColorName).copy(alpha = 0.34f),
-                    onLongPressNormalized = { nx, ny -> onLongPressPage(pageIndex, nx, ny) }
-                )
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(
+                    top = topContentPaddingDp.dp,
+                    bottom = bottomContentPaddingDp.dp,
+                    start = 8.dp,
+                    end = 8.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+            ) {
+                items(pageCount, key = { it }) { pageIndex ->
+                    PdfPageItem(
+                        renderer = renderer,
+                        pageIndex = pageIndex,
+                        bitmapCache = bitmapCache,
+                        highlightRects = if (pageIndex == activePageIndex) activeRects else emptyList(),
+                        highlightColor = getHighlightColor(highlightColorName).copy(alpha = 0.34f),
+                        onLongPressNormalized = { nx, ny -> onLongPressPage(pageIndex, nx, ny) }
+                    )
+                }
             }
         }
     }

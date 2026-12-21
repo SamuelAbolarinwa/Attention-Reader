@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -67,6 +68,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -226,6 +230,19 @@ fun ReaderScreen(
     val isOriginalMode = canShowOriginal && settings.readerViewMode == "ORIGINAL"
     var originalReturnSignal by remember { mutableStateOf(0) }
     var isOriginalPageOffScreen by remember { mutableStateOf(false) }
+    var isOriginalTargetBelow by remember { mutableStateOf(true) }
+    var topToolbarHeightPx by remember { mutableStateOf(0) }
+
+    val isCleanTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
+        it.index == uiState.activeSegmentIndex
+    }
+    val isTargetOffScreen = if (isOriginalMode) isOriginalPageOffScreen else isCleanTargetOffScreen
+    val isTargetBelow = if (isOriginalMode) {
+        isOriginalTargetBelow
+    } else {
+        val firstVis = listState.layoutInfo.visibleItemsInfo.firstOrNull()?.index ?: 0
+        uiState.activeSegmentIndex >= firstVis
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -238,9 +255,20 @@ fun ReaderScreen(
                 .background(MaterialTheme.colorScheme.background)
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .clipToBounds()
         ) {
-            // 1. Document Reading Surface (Original PDF or Clean Reflow)
+            // 1. Document Reading Surface (Original PDF strictly bounded between toolbar & controls)
             if (isOriginalMode && uiState.document != null) {
+                val topInsetDp = with(density) {
+                    if (controlsVisible && topToolbarHeightPx > 0) topToolbarHeightPx.toDp()
+                    else if (controlsVisible) 56.dp
+                    else 0.dp
+                }
+                val bottomInsetDp = with(density) {
+                    if (controlsVisible && controlsHeightPx > 0) controlsHeightPx.toDp()
+                    else if (controlsVisible) 168.dp
+                    else 0.dp
+                }
                 PdfOriginalView(
                     pdfFilePath = uiState.document!!.filePath,
                     activePageIndex = activeSegment?.pageIndex ?: 0,
@@ -248,9 +276,12 @@ fun ReaderScreen(
                     highlightColorName = settings.highlightColor,
                     autoScrollEnabled = settings.autoScrollEnabled && !uiState.isAutoScrollSuspended,
                     returnSignal = originalReturnSignal,
+                    topContentPaddingDp = 8f,
+                    bottomContentPaddingDp = 16f,
                     onSurfaceTap = { controlsVisible = !controlsVisible },
                     onManualScrollAway = { viewModel.setAutoScrollSuspended(true) },
                     onActivePageOffScreenChanged = { isOriginalPageOffScreen = it },
+                    onActiveDirectionChanged = { isOriginalTargetBelow = it },
                     onLongPressPage = { pageIdx, nx, ny ->
                         val matchSeg = uiState.segments.firstOrNull { seg ->
                             seg.pageIndex == pageIdx && seg.rects.any { r ->
@@ -259,10 +290,13 @@ fun ReaderScreen(
                             }
                         } ?: uiState.segments.firstOrNull { it.pageIndex == pageIdx }
                         if (matchSeg != null) {
-                            viewModel.seekToSegment(matchSeg.index)
+                            viewModel.playFromWord(matchSeg.index, 0)
                         }
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = topInsetDp, bottom = bottomInsetDp)
+                        .clipToBounds()
                 )
             } else {
                 val bottomPadDp = with(density) {
@@ -338,7 +372,11 @@ fun ReaderScreen(
                 visible = controlsVisible || showSearchBar,
                 enter = fadeIn() + slideInVertically { -it },
                 exit = fadeOut() + slideOutVertically { -it },
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .onGloballyPositioned { coords ->
+                        topToolbarHeightPx = coords.size.height
+                    }
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.background,
@@ -417,35 +455,6 @@ fun ReaderScreen(
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val isTargetOffScreen = if (isOriginalMode) {
-                                        isOriginalPageOffScreen
-                                    } else {
-                                        listState.layoutInfo.visibleItemsInfo.none {
-                                            it.index == uiState.activeSegmentIndex
-                                        }
-                                    }
-                                    if (uiState.isAutoScrollSuspended && (isTargetOffScreen || isOriginalMode)) {
-                                        Surface(
-                                            onClick = {
-                                                viewModel.setAutoScrollSuspended(false)
-                                                if (isOriginalMode) {
-                                                    originalReturnSignal++
-                                                } else {
-                                                    scrollActiveLineIntoComfortBand(force = true)
-                                                }
-                                            },
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = MaterialTheme.colorScheme.primaryContainer,
-                                            modifier = Modifier.padding(end = 4.dp)
-                                        ) {
-                                            Text(
-                                                text = "Return",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                            )
-                                        }
-                                    }
                                     IconButton(onClick = { showSearchBar = true }) {
                                         Icon(Icons.Default.Search, contentDescription = "Search document")
                                     }
@@ -470,6 +479,23 @@ fun ReaderScreen(
                                             expanded = showTopOverflow,
                                             onDismissRequest = { showTopOverflow = false }
                                         ) {
+                                            if (!uiState.document?.sourceUrl.isNullOrBlank()) {
+                                                DropdownMenuItem(
+                                                    text = { Text("Open original webpage") },
+                                                    onClick = {
+                                                        showTopOverflow = false
+                                                        val url = uiState.document?.sourceUrl ?: return@DropdownMenuItem
+                                                        runCatching {
+                                                            context.startActivity(
+                                                                android.content.Intent(
+                                                                    android.content.Intent.ACTION_VIEW,
+                                                                    android.net.Uri.parse(url)
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                )
+                                            }
                                             if (canShowOriginal) {
                                                 DropdownMenuItem(
                                                     text = { Text(if (isOriginalMode) "Switch to Clean view" else "Switch to Original PDF") },
@@ -538,6 +564,54 @@ fun ReaderScreen(
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    }
+                }
+            }
+
+            // Discreet circular Return-to-reading control (no toolbar clutter, no glow, no text label)
+            val returnBottomOffsetDp = with(density) {
+                (if (controlsHeightPx > 0) controlsHeightPx.toDp() else 168.dp) + 12.dp
+            }
+            AnimatedVisibility(
+                visible = controlsVisible && uiState.isAutoScrollSuspended && isTargetOffScreen,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = returnBottomOffsetDp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = "Return to reading" }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            viewModel.setAutoScrollSuspended(false)
+                            if (isOriginalMode) {
+                                originalReturnSignal++
+                            } else {
+                                scrollActiveLineIntoComfortBand(force = true)
+                            }
+                        }
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isTargetBelow) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                                contentDescription = "Return to reading",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }

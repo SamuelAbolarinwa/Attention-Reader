@@ -73,6 +73,7 @@ class SettingsViewModel(
     fun updateKeepScreenOnReading(enabled: Boolean) = viewModelScope.launch { preferences.updateKeepScreenOnReading(enabled) }
     fun updateKeepScreenOnPocketMode(enabled: Boolean) = viewModelScope.launch { preferences.updateKeepScreenOnPocketMode(enabled) }
     fun updateDimPocketMode(enabled: Boolean) = viewModelScope.launch { preferences.updateDimPocketMode(enabled) }
+    fun updateSkipCitationsAndRefs(enabled: Boolean) = viewModelScope.launch { preferences.updateSkipCitationsAndRefs(enabled) }
 
     fun clearAllAudioCache(onCleared: () -> Unit) {
         viewModelScope.launch {

@@ -168,6 +168,11 @@ fun SettingsScreen(
                 checked = settings.dimPocketMode,
                 onCheckedChange = { viewModel.updateDimPocketMode(it) }
             )
+            SettingsSwitchRow(
+                title = "Skip numeric citations while reading",
+                checked = settings.skipCitationsAndRefs,
+                onCheckedChange = { viewModel.updateSkipCitationsAndRefs(it) }
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
             SectionHeader("Storage")

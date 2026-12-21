@@ -44,6 +44,11 @@ class KokoroMedia3Player(
                 invalidateState()
             }
         }
+        scope.launch {
+            coordinator.coverImagePath.collect {
+                invalidateState()
+            }
+        }
     }
 
     override fun getState(): State {
@@ -64,9 +69,15 @@ class KokoroMedia3Player(
         val title = coordinator.documentTitle.value.ifBlank { "Attention Reader" }
         val voiceName = coordinator.currentVoice.name
 
+        val coverFile = coordinator.currentCoverImagePath?.let { java.io.File(it) }?.takeIf { it.exists() }
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
             .setArtist("Attention Reader • $voiceName")
+            .apply {
+                if (coverFile != null) {
+                    setArtworkUri(android.net.Uri.fromFile(coverFile))
+                }
+            }
             .build()
 
         val mediaItem = MediaItem.Builder()

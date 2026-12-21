@@ -45,6 +45,8 @@ class DocumentRepository(
     private val textDir = File(context.filesDir, "text_content").apply { mkdirs() }
     private val blocksDir = File(context.filesDir, "blocks").apply { mkdirs() }
     private val imagesDir = File(context.filesDir, "doc_images").apply { mkdirs() }
+    private val coversDir = File(context.filesDir, "doc_covers").apply { mkdirs() }
+    private val webTempDir = File(context.cacheDir, "web_temp").apply { mkdirs() }
     private val repositoryScope = CoroutineScope(Dispatchers.IO)
 
     private val _documents = MutableStateFlow<List<DocumentItem>>(emptyList())
@@ -201,6 +203,7 @@ class DocumentRepository(
                 DocumentType.PDF -> ".pdf"
                 DocumentType.DOCX -> ".docx"
                 DocumentType.EPUB -> ".epub"
+                DocumentType.WEB -> ".txt"
                 DocumentType.TEXT -> ".txt"
             }
             val privateFile = File(documentsDir, "$docId$ext")
@@ -258,7 +261,7 @@ class DocumentRepository(
                     blocks = res.blocks
                     extractedText = res.plainText
                 }
-                DocumentType.TEXT -> {
+                DocumentType.TEXT, DocumentType.WEB -> {
                     val raw = privateFile.readText(Charsets.UTF_8)
                     extractedText = raw
                     blocks = raw.split(Regex("""\r?\n\s*\r?\n"""))
@@ -321,14 +324,20 @@ class DocumentRepository(
     suspend fun loadDocumentBlocks(documentId: String): List<DocumentBlock> = withContext(Dispatchers.IO) {
         val blocksFile = File(blocksDir, "$documentId.json")
         val v3Marker = File(blocksDir, "$documentId.v3")
-        if (blocksFile.exists() && v3Marker.exists()) {
+        val v4Marker = File(blocksDir, "$documentId.v4")
+        val doc = getDocumentById(documentId)
+        val isCacheFresh = if (doc?.type == DocumentType.PDF) {
+            blocksFile.exists() && v4Marker.exists()
+        } else {
+            blocksFile.exists() && v3Marker.exists()
+        }
+        if (isCacheFresh) {
             try {
                 return@withContext parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
             } catch (_: Exception) {}
         }
 
         // Safe parser upgrade for previously imported PDFs when original file is still present
-        val doc = getDocumentById(documentId)
         if (doc?.type == DocumentType.PDF && doc.filePath.isNotBlank()) {
             val origPdf = File(doc.filePath)
             if (origPdf.exists()) {
@@ -337,6 +346,7 @@ class DocumentRepository(
                     if (extracted.blocks.isNotEmpty()) {
                         saveBlocks(documentId, extracted.blocks)
                         v3Marker.writeText("3")
+                        v4Marker.writeText("4")
                         return@withContext extracted.blocks
                     }
                 } catch (_: Exception) {}
@@ -410,13 +420,155 @@ class DocumentRepository(
         refreshDocuments()
     }
 
+    suspend fun saveExtractedWebArticle(
+        article: com.kokoro.reader.web.ExtractedWebArticle
+    ): DocumentItem = withContext(Dispatchers.IO) {
+        val canonicalOrSource = article.canonicalUrl ?: article.sourceUrl
+        val existingByUrl = database.documentDao().getDocumentBySourceUrl(canonicalOrSource)
+            ?: database.documentDao().getDocumentBySourceUrl(article.sourceUrl)
+        if (existingByUrl != null) {
+            return@withContext existingByUrl.toDomain()
+        }
+
+        val contentHash = sha256(article.plainText.toByteArray(Charsets.UTF_8))
+        val existingByHash = database.documentDao().getDocumentByContentHash(contentHash)
+        if (existingByHash != null) {
+            return@withContext existingByHash.toDomain()
+        }
+
+        val docId = article.blocks.firstOrNull()?.documentId?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString()
+        val textFile = File(textDir, "$docId.txt")
+        textFile.writeText(article.plainText, Charsets.UTF_8)
+        saveBlocks(docId, article.blocks)
+        File(blocksDir, "$docId.v3").writeText("3")
+
+        val segments = TextSegmenter.segmentBlocks(docId, article.blocks)
+        val totalWords = segments.sumOf { it.wordCount }
+
+        val document = DocumentItem(
+            id = docId,
+            title = article.title,
+            type = DocumentType.WEB,
+            filePath = textFile.absolutePath,
+            uriString = article.sourceUrl,
+            totalSegments = segments.size,
+            currentSegmentIndex = 0,
+            progress = 0f,
+            createdAt = System.currentTimeMillis(),
+            lastOpenedAt = System.currentTimeMillis(),
+            fileSizeBytes = textFile.length(),
+            author = article.author,
+            contentHash = contentHash,
+            wordCount = totalWords,
+            sourceUrl = article.sourceUrl,
+            canonicalUrl = article.canonicalUrl,
+            websiteName = article.websiteName,
+            publicationDate = article.publicationDate,
+            coverImagePath = null,
+            isAcademicPaper = article.isAcademicPaper
+        )
+
+        database.documentDao().insertDocument(DocumentEntity.fromDomain(document))
+        refreshDocuments()
+
+        // Fetch and persist representative cover asynchronously so text import never blocks or fails
+        if (article.coverCandidates.isNotEmpty()) {
+            repositoryScope.launch {
+                val savedCover = com.kokoro.reader.web.CoverExtractor.downloadAndSaveCover(
+                    candidates = article.coverCandidates,
+                    coversDir = coversDir,
+                    documentId = docId
+                )
+                if (savedCover != null) {
+                    database.documentDao().updateCoverImagePath(docId, savedCover)
+                    refreshDocuments()
+                }
+            }
+        }
+        document
+    }
+
+    suspend fun importWebUrl(
+        rawUrl: String,
+        isCancelled: () -> Boolean = { false }
+    ): com.kokoro.reader.web.WebImportResult = withContext(Dispatchers.IO) {
+        val docId = UUID.randomUUID().toString()
+        val result = com.kokoro.reader.web.WebImporter.fetchAndExtract(
+            rawUrl = rawUrl,
+            documentId = docId,
+            tempPdfDir = webTempDir,
+            isCancelled = isCancelled
+        )
+        result
+    }
+
+    suspend fun importDownloadedPdf(
+        tempPdf: File,
+        suggestedName: String,
+        sourceUrl: String?
+    ): Result<DocumentItem> = withContext(Dispatchers.IO) {
+        try {
+            val fileHash = sha256File(tempPdf)
+            val existing = database.documentDao().getDocumentByContentHash(fileHash)
+            if (existing != null) {
+                tempPdf.delete()
+                return@withContext Result.success(existing.toDomain())
+            }
+            val docId = UUID.randomUUID().toString()
+            val privateFile = File(documentsDir, "$docId.pdf")
+            tempPdf.copyTo(privateFile, overwrite = true)
+            tempPdf.delete()
+
+            PdfExtractor.init(context)
+            val res = PdfExtractor.extractBlocks(privateFile, docId, enableOcrFallback = true)
+            if (res.plainText.isBlank() && res.blocks.none { it.speakableText.isNotBlank() }) {
+                privateFile.delete()
+                return@withContext Result.failure(IllegalStateException("No readable text could be extracted from this PDF."))
+            }
+
+            val textFile = File(textDir, "$docId.txt")
+            textFile.writeText(res.plainText, Charsets.UTF_8)
+            saveBlocks(docId, res.blocks)
+            File(blocksDir, "$docId.v3").writeText("3")
+
+            val segments = TextSegmenter.segmentBlocks(docId, res.blocks)
+            val cleanTitle = suggestedName.substringBeforeLast('.').replace('_', ' ').ifBlank { "Imported PDF" }
+            val doc = DocumentItem(
+                id = docId,
+                title = cleanTitle,
+                type = DocumentType.PDF,
+                filePath = privateFile.absolutePath,
+                uriString = sourceUrl,
+                totalSegments = segments.size,
+                createdAt = System.currentTimeMillis(),
+                lastOpenedAt = System.currentTimeMillis(),
+                fileSizeBytes = privateFile.length(),
+                contentHash = fileHash,
+                wordCount = segments.sumOf { it.wordCount },
+                sourceUrl = sourceUrl,
+                canonicalUrl = sourceUrl,
+                websiteName = sourceUrl?.let { runCatching { java.net.URI(it).host?.removePrefix("www.") }.getOrNull() },
+                isAcademicPaper = sourceUrl?.let { com.kokoro.reader.web.WebUrlSafety.resolveArxivInfo(it) != null } ?: false
+            )
+            database.documentDao().insertDocument(DocumentEntity.fromDomain(doc))
+            refreshDocuments()
+            Result.success(doc)
+        } catch (e: Exception) {
+            tempPdf.delete()
+            Result.failure(e)
+        }
+    }
+
     suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {
         val doc = database.documentDao().getDocumentById(documentId)
         doc?.let {
             File(it.filePath).delete()
             File(textDir, "$documentId.txt").delete()
             File(blocksDir, "$documentId.json").delete()
+            File(blocksDir, "$documentId.v3").delete()
             File(imagesDir, documentId).deleteRecursively()
+            File(coversDir, "$documentId.jpg").delete()
             database.cachedAudioDao().deleteByDocumentId(documentId)
             database.bookmarkDao().deleteAllBookmarksForDocument(documentId)
             database.documentDao().deleteDocumentById(documentId)

@@ -36,55 +36,132 @@ object TextNormalizer {
         "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"
     )
 
-    fun normalize(text: String): String {
+    private const val BULLET_CHARS = "\u2022\u25E6\u25AA\u25AB\u25CF\u25CB\u25C6\u25C7\u25BA\u25B8\u2023\u2043\u2713\u2714\u27A2\u27A4"
+    private val BULLET_CLASS_REGEX = Regex("[$BULLET_CHARS]")
+    private val LEADING_LIST_DASH_REGEX = Regex("""(?m)^\s*[-–—*+]\s+""")
+    private val DOT_LEADER_REGEX = Regex("""(?:\.\s*){4,}""")
+    private val REPEATED_SEPARATOR_REGEX = Regex("""[_\-=~*·•]{3,}""")
+    private val ZERO_WIDTH_AND_PUA_REGEX = Regex("""[\u200B-\u200D\u2060\uFEFF\uFFFD\uFFFE\uFFFF\u00AD\uE000-\uF8FF]""")
+    private val NUMERIC_CITATION_REGEX = Regex("""\s*\[\s*\d+(?:\s*[,–\-]\s*\d+)*\s*]""")
+    private val SPEAKABLE_CONTENT_REGEX = Regex("""[\p{L}\p{N}]""")
+    private val CONTROL_CHAR_REGEX = Regex("""[\p{Cc}&&[^\n\t ]]""")
+
+    fun isSpeakable(text: String): Boolean =
+        text.isNotBlank() && SPEAKABLE_CONTENT_REGEX.containsMatchIn(text)
+
+    fun normalize(text: String, skipNumericCitations: Boolean = false): String {
         if (text.isBlank()) return ""
 
         var result = text
 
-        // Replace unicode ligatures and special quotes
+        // 1. Strip non-printing control chars, zero-width chars, broken glyphs & Private Use icon-font glyphs
         result = result
             .replace("\uFB01", "fi")
             .replace("\uFB02", "fl")
+            .replace("\uFB00", "ff")
+            .replace("\uFB03", "ffi")
+            .replace("\uFB04", "ffl")
             .replace("\u201C", "\"")
             .replace("\u201D", "\"")
             .replace("\u2018", "'")
             .replace("\u2019", "'")
-            .replace("\u2014", " - ")
-            .replace("\u2013", " - ")
-            .replace("\u00AD", "") // soft hyphen
+            .replace(ZERO_WIDTH_AND_PUA_REGEX, "")
+            .replace(CONTROL_CHAR_REGEX, "")
 
-        // Currency: $100 -> 100 dollars
-        result = result.replace(Regex("""\$(\d+(\.\d+)?)""")) { match ->
-            "${match.groupValues[1]} dollars"
+        // 2. Replace bullet/decorative list markers with clean pauses (never spoken literally)
+        if (BULLET_CLASS_REGEX.containsMatchIn(result)) {
+            val parts = result.split(BULLET_CLASS_REGEX)
+                .map { it.trim() }
+                .filter { isSpeakable(it) }
+            result = if (parts.isEmpty()) {
+                ""
+            } else {
+                buildString {
+                    parts.forEachIndexed { idx, part ->
+                        val cleaned = part.trim()
+                        if (idx > 0) {
+                            val prev = parts[idx - 1].trimEnd()
+                            if (!prev.endsWith(".") && !prev.endsWith("?") && !prev.endsWith("!")) {
+                                append(". ")
+                            } else {
+                                append(' ')
+                            }
+                        }
+                        append(cleaned)
+                    }
+                }
+            }
+        }
+        result = result.replace(LEADING_LIST_DASH_REGEX, "")
+
+        // 3. Remove dot leaders (e.g., "....", ". . . .") & decorative horizontal separators
+        //    while preserving standard 3-dot ellipses and decimal points.
+        result = result
+            .replace(DOT_LEADER_REGEX, " ")
+            .replace(REPEATED_SEPARATOR_REGEX, " ")
+
+        // 4. Optional dense numeric citation skipping (preserves substantive bracketed prose like [sic])
+        if (skipNumericCitations) {
+            result = result.replace(NUMERIC_CITATION_REGEX, "")
         }
 
-        // Percentage: 50% -> 50 percent
-        result = result.replace(Regex("""(\d+)%""")) { match ->
-            "${match.groupValues[1]} percent"
+        // 5. Return empty string if no speakable letter/digit survives normalization
+        if (!isSpeakable(result)) {
+            return ""
         }
 
-        // Decimals: 3.14 -> 3 point 1 4
-        result = result.replace(Regex("""(\d+)\.(\d+)""")) { match ->
+        // 6. Em/en dashes to brief pause only when used as punctuation (not negative numbers)
+        result = result
+            .replace(Regex("""(?<!\d)\s+[\u2014\u2013]\s+(?!\d)"""), " — ")
+            .replace(Regex("""(?<=\S)\u2014(?=\S)"""), ", ")
+
+        // 6b. Standalone decimals: 3.14 -> 3 point 1 4 (keep ratios 4.63/5.00, mAP@0.5, 1.7× intact)
+        result = result.replace(Regex("""(?<![/@\w])(\d+)\.(\d+)(?![/\w×])""")) { match ->
             val whole = match.groupValues[1]
             val frac = match.groupValues[2].toCharArray().joinToString(" ")
             "$whole point $frac"
         }
 
-        // Years / 4-digit numbers: 2026 -> twenty twenty-six, 1999 -> nineteen ninety-nine
-        result = result.replace(Regex("""\b(19\d\d|20\d\d)\b""")) { match ->
+        // 7. Preserve meaningful math & academic operators without breaking tokens
+        result = result
+            .replace(Regex("""(\d+(?:\.\d+)?)\s*×\s*(\d+(?:\.\d+)?)""")) { m ->
+                "${m.groupValues[1]} by ${m.groupValues[2]}"
+            }
+            .replace(Regex("""(\d+(?:\.\d+)?)\s*×(?![a-zA-Z0-9])""")) { m ->
+                "${m.groupValues[1]} times"
+            }
+            .replace(Regex("""±\s*(\d)""")) { m ->
+                "plus or minus ${m.groupValues[1]}"
+            }
+
+        // 8. Currency: $100 -> 100 dollars
+        result = result.replace(Regex("""\$(\d+(?:\.\d+)?)""")) { match ->
+            "${match.groupValues[1]} dollars"
+        }
+
+        // 9. Percentage: 95% -> 95 percent
+        result = result.replace(Regex("""(\d+(?:\.\d+)?)%""")) { match ->
+            "${match.groupValues[1]} percent"
+        }
+
+        // 10. Years / 4-digit calendar years (avoid altering decimals like 2024.5 or ratios 2024/2025, allow sentence-end "1999.")
+        result = result.replace(Regex("""(?<![.\d/])\b(19\d\d|20\d\d)\b(?![\d/])(?!\.\d)""")) { match ->
             val num = match.value.toInt()
             convertYearToWords(num)
         }
 
-        // Abbreviations
+        // 11. Abbreviations
         for ((pattern, replacement) in ABBREVIATIONS) {
             result = pattern.matcher(result).replaceAll(replacement)
         }
 
-        // Collapse multiple spaces
-        result = result.replace(Regex("""\s+"""), " ").trim()
+        // 12. Collapse multiple spaces and clean isolated leading/trailing orphan separators
+        result = result
+            .replace(Regex("""\s+"""), " ")
+            .replace(Regex("""^[\s.,;:|/\\]+$"""), "")
+            .trim()
 
-        return result
+        return if (isSpeakable(result)) result else ""
     }
 
     private fun convertYearToWords(year: Int): String {
@@ -108,4 +185,3 @@ object TextNormalizer {
         }
     }
 }
-

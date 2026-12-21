@@ -36,6 +36,17 @@ public class DocumentEntity {
     @Nullable
     public String contentHash;
     public int wordCount;
+    @Nullable
+    public String sourceUrl;
+    @Nullable
+    public String canonicalUrl;
+    @Nullable
+    public String websiteName;
+    @Nullable
+    public String publicationDate;
+    @Nullable
+    public String coverImagePath;
+    public boolean isAcademicPaper;
 
     public DocumentEntity() {
         this.id = "";
@@ -61,7 +72,13 @@ public class DocumentEntity {
             @Nullable String collectionName,
             boolean isArchived,
             @Nullable String contentHash,
-            int wordCount
+            int wordCount,
+            @Nullable String sourceUrl,
+            @Nullable String canonicalUrl,
+            @Nullable String websiteName,
+            @Nullable String publicationDate,
+            @Nullable String coverImagePath,
+            boolean isAcademicPaper
     ) {
         this.id = id;
         this.title = title;
@@ -82,6 +99,12 @@ public class DocumentEntity {
         this.isArchived = isArchived;
         this.contentHash = contentHash;
         this.wordCount = wordCount;
+        this.sourceUrl = sourceUrl;
+        this.canonicalUrl = canonicalUrl;
+        this.websiteName = websiteName;
+        this.publicationDate = publicationDate;
+        this.coverImagePath = coverImagePath;
+        this.isAcademicPaper = isAcademicPaper;
     }
 
     public DocumentItem toDomain() {
@@ -110,7 +133,13 @@ public class DocumentEntity {
                 collectionName,
                 isArchived,
                 contentHash,
-                wordCount
+                wordCount,
+                sourceUrl,
+                canonicalUrl,
+                websiteName,
+                publicationDate,
+                coverImagePath,
+                isAcademicPaper
         );
     }
 
@@ -134,7 +163,13 @@ public class DocumentEntity {
                 item.getCollectionName(),
                 item.isArchived(),
                 item.getContentHash(),
-                item.getWordCount()
+                item.getWordCount(),
+                item.getSourceUrl(),
+                item.getCanonicalUrl(),
+                item.getWebsiteName(),
+                item.getPublicationDate(),
+                item.getCoverImagePath(),
+                item.isAcademicPaper()
         );
     }
 }

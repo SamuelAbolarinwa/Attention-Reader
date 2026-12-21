@@ -1,5 +1,6 @@
 package com.kokoro.reader.document
 
+import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.DocumentBlock
 import com.kokoro.reader.data.model.TextSegment
 import com.kokoro.reader.data.model.WordToken
@@ -105,7 +106,10 @@ object TextSegmenter {
                         wordTokens = wordTokens,
                         blockId = block.id,
                         pageIndex = block.anchor.pageIndex,
-                        rects = block.anchor.rects
+                        rects = block.anchor.rects,
+                        blockType = block.type,
+                        isHeading = block.type == BlockType.HEADING,
+                        isListItem = block.type == BlockType.LIST_ITEM
                     )
                 )
                 segmentIndex++

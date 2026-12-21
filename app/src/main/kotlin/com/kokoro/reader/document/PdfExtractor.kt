@@ -442,15 +442,27 @@ object PdfExtractor {
             }
 
             val isHeadingLine = line.fontSize > bodyFontSize * 1.18f && trimmed.length < 120
+            val isBulletStart = Regex("""^[•◦▪▫●○◆◇►▸‣⁃✓✔]\s*""").containsMatchIn(trimmed) ||
+                Regex("""^[-–—]\s+[A-Za-z]""").containsMatchIn(trimmed)
             val verticalGap = prevLine?.let { abs(line.rect.top - it.rect.bottom) } ?: 0f
-            val columnJump = prevLine?.let { abs(line.rect.left - it.rect.left) > 0.25f } ?: false
+            val prevEndedTerminally = prevLine?.text?.trimEnd()?.let { pt ->
+                pt.endsWith('.') || pt.endsWith('?') || pt.endsWith('!') || pt.endsWith(':')
+            } ?: true
+            val leftDelta = prevLine?.let { abs(line.rect.left - it.rect.left) } ?: 0f
+            // Allow hanging indents (up to ~14% width) when line is tight continuation of an unclosed title/entry
+            val isHangingContinuation = prevLine != null && verticalGap <= 0.018f && leftDelta <= 0.14f && !prevEndedTerminally && !isBulletStart
+            val columnJump = prevLine != null && !isHangingContinuation && leftDelta > 0.25f
 
-            if (prevLine != null && (verticalGap > 0.025f || columnJump || isHeadingLine != (currentType == BlockType.HEADING))) {
+            if (prevLine != null && (isBulletStart || verticalGap > 0.025f || columnJump || isHeadingLine != (currentType == BlockType.HEADING))) {
                 flushBlock()
             }
 
             if (currentText.isEmpty()) {
-                currentType = if (isHeadingLine) BlockType.HEADING else BlockType.PARAGRAPH
+                currentType = when {
+                    isHeadingLine -> BlockType.HEADING
+                    isBulletStart -> BlockType.LIST_ITEM
+                    else -> BlockType.PARAGRAPH
+                }
             }
 
             // Dehyphenate soft line-break hyphens

@@ -235,15 +235,26 @@ object GeometricReadingOrder {
             return items.sortedWith(compareBy({ rectOf(it).top }, { rectOf(it).left }))
         }
 
-        // 1. Vertical X-cut (2-column / multi-column split) when a clean gutter exists
+        // 1. Vertical X-cut FIRST when a wide gutter separates overlapping multi-line columns.
+        // Avoid splitting CVs, bibliographies, right-aligned dates, hanging indents, or
+        // short title continuation lines on a small horizontal gap.
         val xSorted = items.sortedBy { rectOf(it).left }
         var maxXRight = rectOf(xSorted[0]).right
         for (i in 1 until xSorted.size) {
             val r = rectOf(xSorted[i])
-            if (r.left - maxXRight > 0.032f) {
+            val gap = r.left - maxXRight
+            if (gap >= 0.08f && items.size >= 3) {
                 val leftCol = xSorted.subList(0, i)
                 val rightCol = xSorted.subList(i, xSorted.size)
-                return xyCut(leftCol, rectOf, depth + 1) + xyCut(rightCol, rectOf, depth + 1)
+                val leftMinY = leftCol.minOf { rectOf(it).top }
+                val leftMaxY = leftCol.maxOf { rectOf(it).bottom }
+                val rightMinY = rightCol.minOf { rectOf(it).top }
+                val rightMaxY = rightCol.maxOf { rectOf(it).bottom }
+                val yOverlap = (minOf(leftMaxY, rightMaxY) - maxOf(leftMinY, rightMinY)).coerceAtLeast(0f)
+                val isGenuineMultiColumn = leftCol.size >= 2 && yOverlap >= 0.04f
+                if (isGenuineMultiColumn) {
+                    return xyCut(leftCol, rectOf, depth + 1) + xyCut(rightCol, rectOf, depth + 1)
+                }
             }
             if (r.right > maxXRight) maxXRight = r.right
         }
@@ -261,6 +272,7 @@ object GeometricReadingOrder {
             if (r.bottom > maxYBottom) maxYBottom = r.bottom
         }
 
-        return items.sortedWith(compareBy({ rectOf(it).top }, { rectOf(it).left }))
+        // Same visual baseline bucket (within 1% of page height) orders left-to-right
+        return items.sortedWith(compareBy({ (rectOf(it).top * 100f).toInt() }, { rectOf(it).left }))
     }
 }

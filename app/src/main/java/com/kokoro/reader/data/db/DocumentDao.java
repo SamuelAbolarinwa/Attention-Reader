@@ -20,6 +20,12 @@ public interface DocumentDao {
     @Query("SELECT * FROM documents WHERE contentHash = :hash LIMIT 1")
     DocumentEntity getDocumentByContentHash(String hash);
 
+    @Query("SELECT * FROM documents WHERE sourceUrl = :url OR canonicalUrl = :url LIMIT 1")
+    DocumentEntity getDocumentBySourceUrl(String url);
+
+    @Query("UPDATE documents SET coverImagePath = :coverPath WHERE id = :id")
+    void updateCoverImagePath(String id, String coverPath);
+
     @Query("SELECT * FROM documents WHERE title LIKE '%' || :query || '%' ORDER BY lastOpenedAt DESC")
     List<DocumentEntity> searchDocuments(String query);
 

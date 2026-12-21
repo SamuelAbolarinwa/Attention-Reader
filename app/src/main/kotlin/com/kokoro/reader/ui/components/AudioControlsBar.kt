@@ -113,7 +113,6 @@ fun AudioControlsBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(dockBg)
-                .navigationBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             // Loading / Preparing / Buffering / Error status banner

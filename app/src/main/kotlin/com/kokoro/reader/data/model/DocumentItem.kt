@@ -35,7 +35,13 @@ data class DocumentItem(
     val collectionName: String? = null,
     val isArchived: Boolean = false,
     val contentHash: String? = null,
-    val wordCount: Int = 0
+    val wordCount: Int = 0,
+    val sourceUrl: String? = null,
+    val canonicalUrl: String? = null,
+    val websiteName: String? = null,
+    val publicationDate: String? = null,
+    val coverImagePath: String? = null,
+    val isAcademicPaper: Boolean = false
 ) {
     val formattedProgress: String
         get() = "${(progress * 100).toInt()}%"

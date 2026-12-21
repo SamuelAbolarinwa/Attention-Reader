@@ -224,6 +224,8 @@ fun ReaderScreen(
     val activeParagraphIdx = activeSegment?.paragraphIndex ?: -1
     val canShowOriginal = uiState.document?.type == DocumentType.PDF
     val isOriginalMode = canShowOriginal && settings.readerViewMode == "ORIGINAL"
+    var originalReturnSignal by remember { mutableStateOf(0) }
+    var isOriginalPageOffScreen by remember { mutableStateOf(false) }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -243,8 +245,23 @@ fun ReaderScreen(
                     pdfFilePath = uiState.document!!.filePath,
                     activePageIndex = activeSegment?.pageIndex ?: 0,
                     activeRects = activeSegment?.rects ?: emptyList(),
+                    highlightColorName = settings.highlightColor,
                     autoScrollEnabled = settings.autoScrollEnabled && !uiState.isAutoScrollSuspended,
+                    returnSignal = originalReturnSignal,
                     onSurfaceTap = { controlsVisible = !controlsVisible },
+                    onManualScrollAway = { viewModel.setAutoScrollSuspended(true) },
+                    onActivePageOffScreenChanged = { isOriginalPageOffScreen = it },
+                    onLongPressPage = { pageIdx, nx, ny ->
+                        val matchSeg = uiState.segments.firstOrNull { seg ->
+                            seg.pageIndex == pageIdx && seg.rects.any { r ->
+                                nx in (r.left - 0.04f)..(r.right + 0.04f) &&
+                                    ny in (r.top - 0.02f)..(r.bottom + 0.02f)
+                            }
+                        } ?: uiState.segments.firstOrNull { it.pageIndex == pageIdx }
+                        if (matchSeg != null) {
+                            viewModel.seekToSegment(matchSeg.index)
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
             } else {
@@ -400,14 +417,22 @@ fun ReaderScreen(
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val isTargetOffScreen = listState.layoutInfo.visibleItemsInfo.none {
-                                        it.index == uiState.activeSegmentIndex
+                                    val isTargetOffScreen = if (isOriginalMode) {
+                                        isOriginalPageOffScreen
+                                    } else {
+                                        listState.layoutInfo.visibleItemsInfo.none {
+                                            it.index == uiState.activeSegmentIndex
+                                        }
                                     }
-                                    if (uiState.isAutoScrollSuspended && isTargetOffScreen && !isOriginalMode) {
+                                    if (uiState.isAutoScrollSuspended && (isTargetOffScreen || isOriginalMode)) {
                                         Surface(
                                             onClick = {
                                                 viewModel.setAutoScrollSuspended(false)
-                                                scrollActiveLineIntoComfortBand(force = true)
+                                                if (isOriginalMode) {
+                                                    originalReturnSignal++
+                                                } else {
+                                                    scrollActiveLineIntoComfortBand(force = true)
+                                                }
                                             },
                                             shape = RoundedCornerShape(8.dp),
                                             color = MaterialTheme.colorScheme.primaryContainer,

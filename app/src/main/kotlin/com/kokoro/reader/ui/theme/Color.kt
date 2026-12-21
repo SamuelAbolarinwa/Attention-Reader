@@ -2,29 +2,35 @@ package com.kokoro.reader.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Central Attention Reader Design Tokens
+// Central Monochromatic Design System
 val SplashBlack = Color(0xFF000000)
 
 // Dark Theme Tokens
-val InkBackground = Color(0xFF101010)
-val InkSecondaryBackground = Color(0xFF191919)
-val InkSurface = Color(0xFF222222)
-val InkSurfaceVariant = Color(0xFF303030)
-val InkBorder = Color(0xFF383838)
-val WarmPaperText = Color(0xFFF5F5F5)
-val WarmPaperMuted = Color(0xFFA3A3A3)
-val MintAccent = Color(0xFF86D9B5)
-val MintDarkAccent = Color(0xFF267355)
+val DarkBackground = Color(0xFF000000)
+val DarkSecondarySurface = Color(0xFF121212)
+val DarkElevatedSurface = Color(0xFF202020)
+val DarkInteractiveSurface = Color(0xFF303030)
+val DarkBorder = Color(0xFF303030)
+val DarkPrimaryText = Color(0xFFFFFFFF)
+val DarkSecondaryText = Color(0xFFA6A6A6)
 
 // Light Theme Tokens
-val LightPaperBackground = Color(0xFFFAFAFA)
-val LightPaperSurface = Color(0xFFF2F2F0)
-val LightPaperSurfaceVariant = Color(0xFFE6E6E3)
-val LightBorder = Color(0xFFDCDCD8)
-val InkText = Color(0xFF141414)
-val InkMuted = Color(0xFF5E5E5E)
+val LightBackground = Color(0xFFFFFFFF)
+val LightSecondarySurface = Color(0xFFF5F5F5)
+val LightElevatedSurface = Color(0xFFEBEBEB)
+val LightInteractiveSurface = Color(0xFFE0E0E0)
+val LightBorder = Color(0xFFDDDDDD)
+val LightPrimaryText = Color(0xFF111111)
+val LightSecondaryText = Color(0xFF595959)
 
-// Reading Background Colors
+// Functional Semantic Colours
+val SemanticSuccessDark = Color(0xFF22C55E)
+val SemanticSuccessLight = Color(0xFF15803D)
+val SemanticInfo = Color(0xFF3B82F6)
+val SemanticWarning = Color(0xFFF59E0B)
+val SemanticError = Color(0xFFEF4444)
+
+// Reading Background Colours
 val SepiaBackground = Color(0xFFFBF0D9)
 val SepiaSurface = Color(0xFFF4E4C1)
 val SepiaText = Color(0xFF5F4B32)
@@ -33,23 +39,25 @@ val OledBlack = Color(0xFF000000)
 val OledSurface = Color(0xFF121212)
 val OledText = Color(0xFFE8E8E8)
 
-// Highlight Colors: subtle passage tint + stronger active word tint
+// Highlight Colours: subtle passage tint + stronger active word tint
 fun getHighlightColor(colorName: String): Color {
     return when (colorName.uppercase()) {
-        "GREEN", "MINT" -> MintAccent.copy(alpha = 0.16f)
-        "BLUE" -> Color(0xFF64B5F6).copy(alpha = 0.18f)
-        "ORANGE", "AMBER" -> Color(0xFFE09F5A).copy(alpha = 0.18f)
-        "YELLOW" -> Color(0xFFE5C85C).copy(alpha = 0.18f)
-        else -> MintAccent.copy(alpha = 0.16f)
+        "GREEN", "MINT" -> Color(0xFF22C55E).copy(alpha = 0.20f)
+        "BLUE" -> Color(0xFF3B82F6).copy(alpha = 0.20f)
+        "ORANGE", "AMBER" -> Color(0xFFF97316).copy(alpha = 0.22f)
+        "PURPLE" -> Color(0xFF9333EA).copy(alpha = 0.20f)
+        "YELLOW" -> Color(0xFFFACC15).copy(alpha = 0.24f)
+        else -> Color(0xFF3B82F6).copy(alpha = 0.20f)
     }
 }
 
 fun getWordHighlightColor(colorName: String): Color {
     return when (colorName.uppercase()) {
-        "GREEN", "MINT" -> MintAccent.copy(alpha = 0.42f)
-        "BLUE" -> Color(0xFF64B5F6).copy(alpha = 0.42f)
-        "ORANGE", "AMBER" -> Color(0xFFE09F5A).copy(alpha = 0.45f)
-        "YELLOW" -> Color(0xFFE5C85C).copy(alpha = 0.45f)
-        else -> MintAccent.copy(alpha = 0.42f)
+        "GREEN", "MINT" -> Color(0xFF22C55E).copy(alpha = 0.48f)
+        "BLUE" -> Color(0xFF3B82F6).copy(alpha = 0.48f)
+        "ORANGE", "AMBER" -> Color(0xFFF97316).copy(alpha = 0.50f)
+        "PURPLE" -> Color(0xFF9333EA).copy(alpha = 0.48f)
+        "YELLOW" -> Color(0xFFFACC15).copy(alpha = 0.55f)
+        else -> Color(0xFF3B82F6).copy(alpha = 0.48f)
     }
 }

@@ -36,7 +36,7 @@ data class KokoroVoice(
             gender = "Male",
             category = VoiceCategory.MALE,
             sid = 0,
-            description = "Balanced bundled default narrator from Phonon 31M",
+            description = "Balanced bundled default narrator from Phonon",
             assetFileName = "../default-voice.safetensors",
             isRecommended = false
         )

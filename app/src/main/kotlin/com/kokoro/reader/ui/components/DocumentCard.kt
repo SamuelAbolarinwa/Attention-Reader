@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Unarchive
@@ -22,6 +23,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kokoro.reader.data.model.DocumentItem
 import com.kokoro.reader.data.model.DocumentType
+import com.kokoro.reader.ui.theme.SemanticSuccessDark
+import kotlin.math.abs
 
 @Composable
 fun DocumentCard(
@@ -52,16 +55,30 @@ fun DocumentCard(
 ) {
     var showMenu by remember { mutableStateOf(false) }
 
-    val (coverBg, typeLabel) = when (document.type) {
-        DocumentType.PDF -> Pair(Color(0xFF282625), "PDF")
-        DocumentType.DOCX -> Pair(Color(0xFF202825), "DOCX")
-        DocumentType.EPUB -> Pair(Color(0xFF24262A), "EPUB")
-        DocumentType.TEXT -> Pair(Color(0xFF272725), "TXT")
+    val coverPalette = remember {
+        listOf(
+            Color(0xFF222629),
+            Color(0xFF1F2724),
+            Color(0xFF262329),
+            Color(0xFF292521),
+            Color(0xFF1F242B),
+            Color(0xFF262626)
+        )
+    }
+    val coverBg = remember(document.id) {
+        coverPalette[abs(document.id.hashCode()) % coverPalette.size]
+    }
+    val typeLabel = when (document.type) {
+        DocumentType.PDF -> "PDF"
+        DocumentType.DOCX -> "DOCX"
+        DocumentType.EPUB -> "EPUB"
+        DocumentType.TEXT -> "TXT"
     }
     val cleanTitle = document.title
         .replace(Regex("""\.(pdf|docx|epub|txt)$""", RegexOption.IGNORE_CASE), "")
         .replace('_', ' ')
         .trim()
+    val isCompleted = document.progress >= 0.99f
 
     Row(
         modifier = modifier
@@ -71,30 +88,20 @@ fun DocumentCard(
             .padding(vertical = 8.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Minimalist editorial cover tile
+        // Minimal restrained cover thumbnail (no cramped filename overlay)
         Box(
             modifier = Modifier
-                .width(56.dp)
-                .height(78.dp)
+                .width(52.dp)
+                .height(72.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(coverBg)
                 .padding(6.dp)
         ) {
             Text(
                 text = typeLabel,
-                color = Color(0xFFA3A3A3),
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.align(Alignment.TopStart)
-            )
-            Text(
-                text = cleanTitle,
-                color = Color(0xFFF5F5F5),
+                color = Color(0xFFA6A6A6),
                 fontSize = 9.sp,
-                lineHeight = 11.sp,
                 fontWeight = FontWeight.Medium,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.align(Alignment.BottomStart)
             )
         }
@@ -132,21 +139,41 @@ fun DocumentCard(
 
             val pct = (document.progress * 100).toInt()
             val minsLeft = document.estimatedRemainingMinutes
-            val metaLine = buildString {
-                if (pct > 0) append("$pct% • ")
-                append(
-                    when {
-                        minsLeft <= 0 -> "Completed"
-                        minsLeft == 1 -> "1 min left"
-                        else -> "$minsLeft mins left"
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isCompleted) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Completed",
+                        tint = SemanticSuccessDark,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Completed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    val metaLine = buildString {
+                        if (pct > 0) append("$pct% • ")
+                        append(if (minsLeft == 1) "1 min left" else "$minsLeft mins left")
                     }
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (document.progress in 0.01f..0.989f) {
+                Spacer(modifier = Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { document.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(2.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
                 )
             }
-            Text(
-                text = metaLine,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
 
         Box {

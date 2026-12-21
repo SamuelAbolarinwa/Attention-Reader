@@ -13,39 +13,41 @@ import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
 private val AttentionDarkColorScheme = darkColorScheme(
-    primary = MintAccent,
-    onPrimary = InkBackground,
-    primaryContainer = InkSurfaceVariant,
-    onPrimaryContainer = WarmPaperText,
-    secondary = WarmPaperMuted,
-    onSecondary = InkBackground,
-    background = InkBackground,
-    onBackground = WarmPaperText,
-    surface = InkSurface,
-    onSurface = WarmPaperText,
-    surfaceVariant = InkSurfaceVariant,
-    onSurfaceVariant = WarmPaperMuted,
-    outline = InkBorder
+    primary = DarkPrimaryText,
+    onPrimary = DarkBackground,
+    primaryContainer = DarkInteractiveSurface,
+    onPrimaryContainer = DarkPrimaryText,
+    secondary = DarkSecondaryText,
+    onSecondary = DarkBackground,
+    background = DarkBackground,
+    onBackground = DarkPrimaryText,
+    surface = DarkSecondarySurface,
+    onSurface = DarkPrimaryText,
+    surfaceVariant = DarkElevatedSurface,
+    onSurfaceVariant = DarkSecondaryText,
+    outline = DarkBorder,
+    error = SemanticError
 )
 
 private val AttentionLightColorScheme = lightColorScheme(
-    primary = MintDarkAccent,
-    onPrimary = Color.White,
-    primaryContainer = LightPaperSurfaceVariant,
-    onPrimaryContainer = InkText,
-    secondary = InkMuted,
-    onSecondary = Color.White,
-    background = LightPaperBackground,
-    onBackground = InkText,
-    surface = LightPaperSurface,
-    onSurface = InkText,
-    surfaceVariant = LightPaperSurfaceVariant,
-    onSurfaceVariant = InkMuted,
-    outline = LightBorder
+    primary = LightPrimaryText,
+    onPrimary = LightBackground,
+    primaryContainer = LightInteractiveSurface,
+    onPrimaryContainer = LightPrimaryText,
+    secondary = LightSecondaryText,
+    onSecondary = LightBackground,
+    background = LightBackground,
+    onBackground = LightPrimaryText,
+    surface = LightSecondarySurface,
+    onSurface = LightPrimaryText,
+    surfaceVariant = LightElevatedSurface,
+    onSurfaceVariant = LightSecondaryText,
+    outline = LightBorder,
+    error = Color(0xFFDC2626)
 )
 
 private val SepiaColorScheme = lightColorScheme(
-    primary = Color(0xFF2B7A5B),
+    primary = SepiaText,
     onPrimary = Color.White,
     primaryContainer = Color(0xFFE6DEC8),
     onPrimaryContainer = SepiaText,
@@ -59,16 +61,16 @@ private val SepiaColorScheme = lightColorScheme(
 )
 
 private val OledColorScheme = darkColorScheme(
-    primary = MintAccent,
+    primary = OledText,
     onPrimary = OledBlack,
-    primaryContainer = Color(0xFF1E332A),
+    primaryContainer = DarkInteractiveSurface,
     onPrimaryContainer = OledText,
     background = OledBlack,
     surface = OledSurface,
     surfaceVariant = Color(0xFF1A1A1A),
     onBackground = OledText,
     onSurface = OledText,
-    onSurfaceVariant = Color(0xFF9A9FA5)
+    onSurfaceVariant = DarkSecondaryText
 )
 
 @Composable

@@ -9,6 +9,7 @@ import com.kokoro.reader.data.cache.AudioCacheManager
 import com.kokoro.reader.data.db.AppDatabase
 import com.kokoro.reader.data.preferences.ReaderPreferences
 import com.kokoro.reader.data.repository.DocumentRepository
+import com.kokoro.reader.tts.EngineMetadata
 import com.kokoro.reader.tts.KokoroEngine
 import com.kokoro.reader.tts.KokoroModelManager
 import com.kokoro.reader.tts.PhononBackend
@@ -57,6 +58,7 @@ class KokoroReaderApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.kokoro.reader.document.PdfExtractor.init(this)
         com.kokoro.reader.data.model.KokoroVoice.loadCatalog(this)
 
         database = AppDatabase.getInstance(this)
@@ -94,11 +96,11 @@ class KokoroReaderApp : Application() {
             val threads = runBlocking(Dispatchers.IO) {
                 preferences.settingsFlow.first().inferenceThreads
             }
-            Log.i(LOGCAT_TAG, "ensureTtsInitialized: Loading bundled Phonon 31M Q4_K from ${modelDir.absolutePath} with $threads threads...")
+            Log.i(LOGCAT_TAG, "ensureTtsInitialized: Loading bundled ${EngineMetadata.MODEL_NAME} ${EngineMetadata.MODEL_PRECISION} from ${modelDir.absolutePath} with $threads threads...")
 
             val result = ttsEngine.initialize(modelDir, threads)
             return if (result.isSuccess) {
-                Log.i(LOGCAT_TAG, "ensureTtsInitialized: Phonon 31M initialized and ready for streaming synthesis!")
+                Log.i(LOGCAT_TAG, "ensureTtsInitialized: ${EngineMetadata.MODEL_NAME} initialized and ready for streaming synthesis!")
                 appScope.launch(Dispatchers.IO) {
                     val recovered = modelManager.cleanObsoleteKokoroModels()
                     if (recovered > 0L) {

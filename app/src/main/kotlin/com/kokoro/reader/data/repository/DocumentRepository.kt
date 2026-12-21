@@ -320,14 +320,35 @@ class DocumentRepository(
 
     suspend fun loadDocumentBlocks(documentId: String): List<DocumentBlock> = withContext(Dispatchers.IO) {
         val blocksFile = File(blocksDir, "$documentId.json")
-        val v2Marker = File(blocksDir, "$documentId.v2")
+        val v3Marker = File(blocksDir, "$documentId.v3")
+        if (blocksFile.exists() && v3Marker.exists()) {
+            try {
+                return@withContext parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
+            } catch (_: Exception) {}
+        }
+
+        // Safe parser upgrade for previously imported PDFs when original file is still present
+        val doc = getDocumentById(documentId)
+        if (doc?.type == DocumentType.PDF && doc.filePath.isNotBlank()) {
+            val origPdf = File(doc.filePath)
+            if (origPdf.exists()) {
+                try {
+                    val extracted = PdfExtractor.extractBlocks(origPdf, documentId, enableOcrFallback = true)
+                    if (extracted.blocks.isNotEmpty()) {
+                        saveBlocks(documentId, extracted.blocks)
+                        v3Marker.writeText("3")
+                        return@withContext extracted.blocks
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         if (blocksFile.exists()) {
             try {
                 val raw = parseBlocksJson(blocksFile.readText(Charsets.UTF_8))
-                if (v2Marker.exists()) return@withContext raw
                 val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(raw)
                 saveBlocks(documentId, repaired)
-                v2Marker.writeText("2")
+                v3Marker.writeText("3")
                 return@withContext repaired
             } catch (_: Exception) {}
         }
@@ -351,7 +372,7 @@ class DocumentRepository(
             }
         val repaired = com.kokoro.reader.document.ParagraphRepairer.repairBlocks(legacyBlocks)
         saveBlocks(documentId, repaired)
-        v2Marker.writeText("2")
+        v3Marker.writeText("3")
         repaired
     }
 

@@ -130,6 +130,7 @@ class KokoroModelManager(private val context: Context) {
                 File(modelDir, "voices").let { it.exists() && it.isDirectory && (it.listFiles()?.isNotEmpty() == true) }
 
         val hasWeights = when (variantId) {
+            "phonon_13m_en_q8" -> File(modelDir, "model.q8.gguf").let { it.exists() && it.length() > 15_000_000L }
             "phonon_31m_en_q4k" -> File(modelDir, "model.q4k.gguf").let { it.exists() && it.length() > 40_000_000L }
             "phonon_31m_en_q8" -> File(modelDir, "model.q8.gguf").let { it.exists() && it.length() > 50_000_000L }
             else -> File(modelDir, "model.q4k.gguf").exists() ||

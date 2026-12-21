@@ -6,16 +6,18 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +30,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -37,30 +40,41 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.kokoro.reader.data.model.NormalizedRect
-import com.kokoro.reader.ui.theme.MintAccent
+import com.kokoro.reader.ui.theme.getHighlightColor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * Renders original PDF pages using Android's PdfRenderer with bounded LRU bitmap caching,
- * pinch-to-zoom/pan, and synchronized highlight overlays mapped to SourceAnchor rects.
+ * viewport-aware pinch/double-tap zoom, manual scroll suspension, Return-to-reading sync,
+ * and synchronized highlight overlays.
  */
 @Composable
 fun PdfOriginalView(
     pdfFilePath: String,
     activePageIndex: Int,
     activeRects: List<NormalizedRect>,
+    highlightColorName: String = "BLUE",
     autoScrollEnabled: Boolean,
+    returnSignal: Int = 0,
     onSurfaceTap: () -> Unit,
+    onManualScrollAway: () -> Unit = {},
+    onActivePageOffScreenChanged: (Boolean) -> Unit = {},
+    onLongPressPage: (pageIndex: Int, normX: Float, normY: Float) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val file = remember(pdfFilePath) { File(pdfFilePath) }
     var pageCount by remember { mutableStateOf(0) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
 
     val rendererHolder = remember(pdfFilePath) {
         var pfd: ParcelFileDescriptor? = null
@@ -76,7 +90,6 @@ fun PdfOriginalView(
     }
 
     val bitmapCache = remember(pdfFilePath) {
-        // Bounded ~24 MB LRU cache for rendered page tiles
         object : LruCache<Int, Bitmap>(24 * 1024) {
             override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount / 1024
         }
@@ -92,9 +105,38 @@ fun PdfOriginalView(
 
     val listState = rememberLazyListState()
 
-    LaunchedEffect(activePageIndex, autoScrollEnabled) {
-        if (autoScrollEnabled && activePageIndex in 0 until pageCount) {
-            listState.animateScrollToItem(activePageIndex)
+    // Scroll to active page when auto-follow is enabled or Return to Reading is tapped
+    LaunchedEffect(activePageIndex, autoScrollEnabled, returnSignal) {
+        if ((autoScrollEnabled || returnSignal > 0) && activePageIndex in 0 until pageCount) {
+            isProgrammaticScroll = true
+            try {
+                if (returnSignal > 0) {
+                    panOffset = Offset.Zero
+                }
+                listState.animateScrollToItem(activePageIndex)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    // Track manual scroll suspension & off-screen visibility for Return to Reading button
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                if (scrolling && !isProgrammaticScroll) {
+                    onManualScrollAway()
+                }
+            }
+    }
+
+    LaunchedEffect(listState, activePageIndex) {
+        snapshotFlow {
+            val vis = listState.layoutInfo.visibleItemsInfo
+            vis.none { it.index == activePageIndex }
+        }.distinctUntilChanged().collect { offScreen ->
+            onActivePageOffScreenChanged(offScreen)
         }
     }
 
@@ -112,21 +154,43 @@ fun PdfOriginalView(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { containerSize = it }
             .pointerInput(Unit) {
-                detectTapGestures(onTap = { onSurfaceTap() })
-            }
-            .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val newScale = (zoomScale * zoom).coerceIn(1f, 3.2f)
-                    zoomScale = newScale
-                    panOffset = if (newScale > 1.01f) {
-                        Offset(
-                            x = (panOffset.x + pan.x).coerceIn(-600f, 600f),
-                            y = (panOffset.y + pan.y).coerceIn(-600f, 600f)
-                        )
-                    } else {
-                        Offset.Zero
+                detectTapGestures(
+                    onTap = { onSurfaceTap() },
+                    onDoubleTap = {
+                        if (zoomScale > 1.2f) {
+                            zoomScale = 1f
+                            panOffset = Offset.Zero
+                        } else {
+                            zoomScale = 2.0f
+                        }
                     }
+                )
+            }
+            .pointerInput(containerSize) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+                        if (zoomChange != 1f || zoomScale > 1.02f) {
+                            val newScale = (zoomScale * zoomChange).coerceIn(1f, 3.2f)
+                            zoomScale = newScale
+                            if (newScale > 1.02f) {
+                                val maxX = ((containerSize.width * (newScale - 1f)) / 2f).coerceAtLeast(0f)
+                                val maxY = ((containerSize.height * (newScale - 1f)) / 2f).coerceAtLeast(0f)
+                                panOffset = Offset(
+                                    x = (panOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                    y = (panOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                )
+                                event.changes.forEach { it.consume() }
+                            } else {
+                                panOffset = Offset.Zero
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             }
     ) {
@@ -148,7 +212,9 @@ fun PdfOriginalView(
                     renderer = renderer,
                     pageIndex = pageIndex,
                     bitmapCache = bitmapCache,
-                    highlightRects = if (pageIndex == activePageIndex) activeRects else emptyList()
+                    highlightRects = if (pageIndex == activePageIndex) activeRects else emptyList(),
+                    highlightColor = getHighlightColor(highlightColorName).copy(alpha = 0.34f),
+                    onLongPressNormalized = { nx, ny -> onLongPressPage(pageIndex, nx, ny) }
                 )
             }
         }
@@ -160,10 +226,13 @@ private fun PdfPageItem(
     renderer: PdfRenderer,
     pageIndex: Int,
     bitmapCache: LruCache<Int, Bitmap>,
-    highlightRects: List<NormalizedRect>
+    highlightRects: List<NormalizedRect>,
+    highlightColor: Color,
+    onLongPressNormalized: (Float, Float) -> Unit
 ) {
     var bitmap by remember(pageIndex) { mutableStateOf(bitmapCache.get(pageIndex)) }
     var aspectRatio by remember(pageIndex) { mutableFloatStateOf(0.75f) }
+    var itemSize by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(pageIndex) {
         val cached = bitmapCache.get(pageIndex)
@@ -174,14 +243,14 @@ private fun PdfPageItem(
             val rendered = withContext(Dispatchers.IO) {
                 synchronized(renderer) {
                     try {
-                        renderer.openPage(pageIndex).use { page ->
-                            val targetW = 1280
-                            val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceIn(200, 2200)
-                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(android.graphics.Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            bmp
-                        }
+                        val page = renderer.openPage(pageIndex)
+                        val targetW = 1120
+                        val targetH = ((targetW.toFloat() / page.width.coerceAtLeast(1)) * page.height).toInt().coerceAtLeast(100)
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        page.close()
+                        bmp
                     } catch (_: Exception) {
                         null
                     }
@@ -195,16 +264,30 @@ private fun PdfPageItem(
         }
     }
 
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatio)
+            .background(Color.White)
+            .onSizeChanged { itemSize = it }
+            .pointerInput(pageIndex, itemSize) {
+                detectTapGestures(
+                    onLongPress = { offset ->
+                        if (itemSize.width > 0 && itemSize.height > 0) {
+                            onLongPressNormalized(
+                                (offset.x / itemSize.width).coerceIn(0f, 1f),
+                                (offset.y / itemSize.height).coerceIn(0f, 1f)
+                            )
+                        }
+                    }
+                )
+            }
     ) {
         val bmp = bitmap
         if (bmp != null) {
             Image(
                 bitmap = bmp.asImageBitmap(),
-                contentDescription = "Page ${pageIndex + 1}",
+                contentDescription = "PDF Page ${pageIndex + 1}",
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize()
             )
@@ -216,7 +299,7 @@ private fun PdfPageItem(
                         val w = ((r.right - r.left) * size.width).coerceAtLeast(8f)
                         val h = ((r.bottom - r.top) * size.height).coerceAtLeast(10f)
                         drawRect(
-                            color = MintAccent.copy(alpha = 0.32f),
+                            color = highlightColor,
                             topLeft = Offset(left, top),
                             size = Size(w, h)
                         )
@@ -228,7 +311,7 @@ private fun PdfPageItem(
                 Text(
                     text = "Rendering page ${pageIndex + 1}…",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = Color.DarkGray
                 )
             }
         }

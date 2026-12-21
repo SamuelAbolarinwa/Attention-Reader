@@ -202,12 +202,17 @@ object PdfExtractor {
                         val renderer = pdfRenderer
                         if (renderer != null && pageIdx < renderer.pageCount) {
                             val nativeRects = nativeLines?.map { it.rect }.orEmpty()
+                            val nativeTextJoined = nativeLines?.joinToString(" ") { it.text }?.lowercase().orEmpty()
                             val ocrBlocks = runOcrOnPage(renderer, pageIdx, documentId, orderIdx)
                                 .filter { b ->
                                     if (nativeRects.isEmpty()) true
                                     else {
                                         val firstRect = b.anchor.rects.firstOrNull()
-                                        firstRect == null || !DocumentRouter.overlapsNative(firstRect, nativeRects, iouThreshold = 0.65f)
+                                        val overlapsGeom = firstRect != null && DocumentRouter.overlapsNative(firstRect, nativeRects, iouThreshold = 0.75f)
+                                        val textAlreadyPresent = b.displayText.trim().lowercase().let { t ->
+                                            t.length >= 12 && nativeTextJoined.contains(t.take(24))
+                                        }
+                                        !(overlapsGeom && textAlreadyPresent)
                                     }
                                 }
                             pageBlocks.addAll(ocrBlocks)
@@ -510,7 +515,10 @@ object PdfExtractor {
                 bottom = (maxY / pageHeight).coerceIn(0f, 1f)
             )
             val avgFont = if (textPositions.isNotEmpty()) fontSum / textPositions.size else 11f
-            lines.add(PositionedLine(pageIndex, text, rect, avgFont))
+            val cleanText = ProsodyController.cleanExtractionArtefacts(text)
+            if (cleanText.isNotBlank()) {
+                lines.add(PositionedLine(pageIndex, cleanText, rect, avgFont))
+            }
         }
 
         fun getSortedLines(): List<PositionedLine> = lines

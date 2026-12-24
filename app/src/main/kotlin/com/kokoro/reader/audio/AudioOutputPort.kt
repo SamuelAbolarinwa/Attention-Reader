@@ -4,7 +4,8 @@ enum class PauseReason {
     EXPLICIT_USER,
     FOCUS_LOSS_TRANSIENT,
     FOCUS_LOSS_PERMANENT,
-    BECOMING_NOISY
+    BECOMING_NOISY,
+    SLEEP_TIMER
 }
 
 /**
@@ -29,6 +30,7 @@ interface AudioOutputPort {
     fun getStreamUnderrunCount(sessionId: Long): Int
     fun setStreamSpeed(sessionId: Long, speed: Float)
     fun setStreamPitchSemitones(sessionId: Long, semitones: Float)
+    fun setStreamVolume(sessionId: Long, volume: Float) {}
     fun stopStream(sessionId: Long? = null)
     fun stopAll()
 }

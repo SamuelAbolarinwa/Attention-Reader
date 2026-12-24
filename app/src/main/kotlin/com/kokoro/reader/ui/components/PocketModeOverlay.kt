@@ -51,6 +51,7 @@ fun PocketModeOverlay(
     progressPercent: Int,
     keepScreenOn: Boolean,
     dimDisplay: Boolean,
+    allowScreenSleepOverride: Boolean = false,
     onUnlock: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -59,13 +60,16 @@ fun PocketModeOverlay(
     val unlockThresholdPx = with(density) { 120.dp.toPx() }
     var dragDistancePx by remember { mutableFloatStateOf(0f) }
 
-    // Window-scoped keep-screen-on and dimming, restored cleanly on exit
-    DisposableEffect(keepScreenOn, dimDisplay) {
+    // Window-scoped keep-screen-on and dimming; sleep-timer expiry clears FLAG_KEEP_SCREEN_ON immediately
+    val effectiveKeepScreenOn = keepScreenOn && !allowScreenSleepOverride
+    DisposableEffect(effectiveKeepScreenOn, dimDisplay) {
         val window = (context as? Activity)?.window
         val prevBrightness = window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         if (window != null) {
-            if (keepScreenOn) {
+            if (effectiveKeepScreenOn) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
             if (dimDisplay) {
                 val lp = window.attributes
@@ -75,7 +79,7 @@ fun PocketModeOverlay(
         }
         onDispose {
             if (window != null) {
-                if (keepScreenOn) {
+                if (effectiveKeepScreenOn) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
                 if (dimDisplay) {

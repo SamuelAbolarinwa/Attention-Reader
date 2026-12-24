@@ -43,7 +43,13 @@ data class ReaderSettings(
     val keepScreenOnPocketMode: Boolean = true,
     val dimPocketMode: Boolean = true,
     val skipCitationsAndRefs: Boolean = false,
-    val explicitVoiceDocumentIds: Set<String> = emptySet()
+    val explicitVoiceDocumentIds: Set<String> = emptySet(),
+    val sleepFadeOutEnabled: Boolean = true,
+    val sleepAllowScreenSleep: Boolean = true,
+    val backgroundSoundMode: String = "OFF",
+    val backgroundLocalUri: String? = null,
+    val backgroundVolume: Float = 0.15f,
+    val narrationVolume: Float = 1.0f
 ) {
     fun pitchForVoice(voiceId: String): Float =
         voicePitchSemitones[voiceId] ?: 0f
@@ -77,6 +83,12 @@ class ReaderPreferences(private val context: Context) {
         val DIM_POCKET_MODE = booleanPreferencesKey("dim_pocket_mode")
         val SKIP_CITATIONS_REFS = booleanPreferencesKey("skip_citations_and_refs")
         val EXPLICIT_VOICE_DOCS = stringSetPreferencesKey("explicit_voice_doc_ids")
+        val SLEEP_FADE_OUT = booleanPreferencesKey("sleep_fade_out_enabled")
+        val SLEEP_ALLOW_SCREEN_SLEEP = booleanPreferencesKey("sleep_allow_screen_sleep")
+        val BG_SOUND_MODE = stringPreferencesKey("background_sound_mode")
+        val BG_LOCAL_URI = stringPreferencesKey("background_local_uri")
+        val BG_VOLUME = floatPreferencesKey("background_volume")
+        val NARRATION_VOLUME = floatPreferencesKey("narration_volume")
     }
 
     val settingsFlow: Flow<ReaderSettings> = context.dataStore.data.map { prefs ->
@@ -106,7 +118,13 @@ class ReaderPreferences(private val context: Context) {
             keepScreenOnPocketMode = prefs[Keys.KEEP_SCREEN_ON_POCKET] ?: true,
             dimPocketMode = prefs[Keys.DIM_POCKET_MODE] ?: true,
             skipCitationsAndRefs = prefs[Keys.SKIP_CITATIONS_REFS] ?: false,
-            explicitVoiceDocumentIds = prefs[Keys.EXPLICIT_VOICE_DOCS] ?: emptySet()
+            explicitVoiceDocumentIds = prefs[Keys.EXPLICIT_VOICE_DOCS] ?: emptySet(),
+            sleepFadeOutEnabled = prefs[Keys.SLEEP_FADE_OUT] ?: true,
+            sleepAllowScreenSleep = prefs[Keys.SLEEP_ALLOW_SCREEN_SLEEP] ?: true,
+            backgroundSoundMode = prefs[Keys.BG_SOUND_MODE] ?: "OFF",
+            backgroundLocalUri = prefs[Keys.BG_LOCAL_URI],
+            backgroundVolume = prefs[Keys.BG_VOLUME] ?: 0.15f,
+            narrationVolume = prefs[Keys.NARRATION_VOLUME] ?: 1.0f
         )
     }
 
@@ -282,5 +300,32 @@ class ReaderPreferences(private val context: Context) {
                 prefs[Keys.EXPLICIT_VOICE_DOCS] = current
             }
         }
+    }
+
+    suspend fun updateSleepFadeOut(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SLEEP_FADE_OUT] = enabled }
+    }
+
+    suspend fun updateSleepAllowScreenSleep(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SLEEP_ALLOW_SCREEN_SLEEP] = enabled }
+    }
+
+    suspend fun updateBackgroundSound(mode: String, localUri: String? = null) {
+        context.dataStore.edit {
+            it[Keys.BG_SOUND_MODE] = mode
+            if (localUri != null) {
+                it[Keys.BG_LOCAL_URI] = localUri
+            } else if (mode != "LOCAL_FILE") {
+                it.remove(Keys.BG_LOCAL_URI)
+            }
+        }
+    }
+
+    suspend fun updateBackgroundVolume(volume: Float) {
+        context.dataStore.edit { it[Keys.BG_VOLUME] = volume.coerceIn(0f, 1f) }
+    }
+
+    suspend fun updateNarrationVolume(volume: Float) {
+        context.dataStore.edit { it[Keys.NARRATION_VOLUME] = volume.coerceIn(0.1f, 1f) }
     }
 }

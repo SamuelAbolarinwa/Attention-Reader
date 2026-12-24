@@ -8,8 +8,10 @@ import com.kokoro.reader.BuildConfig
 import com.kokoro.reader.KokoroReaderApp
 import com.kokoro.reader.audio.AudioPlaybackState
 import com.kokoro.reader.audio.AudioPlayerEngine
+import com.kokoro.reader.audio.BackgroundSoundMode
 import com.kokoro.reader.audio.NarrationCoordinator
 import com.kokoro.reader.audio.PreparationWorker
+import com.kokoro.reader.audio.SleepTimerState
 import com.kokoro.reader.data.cache.DocumentIndexManifest
 import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.Bookmark
@@ -139,6 +141,7 @@ class ReaderViewModel(
     )
 
     val playbackState: StateFlow<AudioPlaybackState> = narrationCoordinator.playbackState
+    val sleepTimerState: StateFlow<SleepTimerState> = narrationCoordinator.sleepTimer.state
     val currentPositionMs: StateFlow<Long> = narrationCoordinator.currentPositionMs
     val isBuffering: StateFlow<Boolean> = narrationCoordinator.isBuffering
     val bufferedDurationSec: StateFlow<Float> = narrationCoordinator.bufferedDurationSec
@@ -597,6 +600,75 @@ class ReaderViewModel(
 
     fun forceStartNow() = narrationCoordinator.forceStartNow()
     fun cancelPrefill() = narrationCoordinator.cancelPrefill()
+
+    // --- Sleep timer (owned by NarrationCoordinator so it survives UI/rotation/background) ---
+
+    fun currentChapterEndSegment(): Pair<Int, String>? {
+        val state = _uiState.value
+        val chapters = state.chapters
+        if (chapters.isEmpty()) return null
+        val curSeg = state.activeSegmentIndex
+        val currentIdx = chapters.indexOfLast { it.segmentIndex <= curSeg }.takeIf { it >= 0 } ?: 0
+        val currentChapter = chapters[currentIdx]
+        val nextChapter = chapters.getOrNull(currentIdx + 1)
+        val total = state.totalSegments.takeIf { it > 0 } ?: state.segments.size
+        val endSeg = if (nextChapter != null) (nextChapter.segmentIndex - 1).coerceAtLeast(curSeg) else (total - 1).coerceAtLeast(0)
+        return endSeg to currentChapter.title
+    }
+
+    fun startSleepTimerMinutes(minutes: Int) {
+        narrationCoordinator.sleepTimer.startDurationMinutes(minutes)
+    }
+
+    fun startSleepTimerEndOfChapter() {
+        val target = currentChapterEndSegment() ?: return
+        narrationCoordinator.sleepTimer.startEndOfChapter(target.first, target.second)
+    }
+
+    fun startSleepTimerEndOfDocument() {
+        narrationCoordinator.sleepTimer.startEndOfDocument()
+    }
+
+    fun extendSleepTimer5Minutes() {
+        narrationCoordinator.sleepTimer.extendByMinutes(5)
+    }
+
+    fun cancelSleepTimer() {
+        narrationCoordinator.sleepTimer.cancel()
+    }
+
+    fun setSleepFadeOut(enabled: Boolean) {
+        narrationCoordinator.sleepTimer.fadeOutEnabled = enabled
+        viewModelScope.launch { preferences.updateSleepFadeOut(enabled) }
+    }
+
+    fun setSleepAllowScreenSleep(enabled: Boolean) {
+        narrationCoordinator.sleepTimer.allowScreenSleepOnExpire = enabled
+        viewModelScope.launch { preferences.updateSleepAllowScreenSleep(enabled) }
+    }
+
+    fun clearScreenSleepOverride() {
+        narrationCoordinator.sleepTimer.clearScreenSleepOverride()
+    }
+
+    // --- Background sounds & independent volumes ---
+
+    val backgroundAudioError: StateFlow<String?> = app.backgroundAudioManager.errorMessage
+
+    fun setBackgroundSoundMode(mode: BackgroundSoundMode, localUri: String? = null) {
+        narrationCoordinator.setBackgroundSound(mode, localUri)
+        viewModelScope.launch { preferences.updateBackgroundSound(mode.id, localUri) }
+    }
+
+    fun setNarrationVolume(volume: Float) {
+        narrationCoordinator.setNarrationVolume(volume)
+        viewModelScope.launch { preferences.updateNarrationVolume(volume) }
+    }
+
+    fun setBackgroundVolume(volume: Float) {
+        narrationCoordinator.setBackgroundVolume(volume)
+        viewModelScope.launch { preferences.updateBackgroundVolume(volume) }
+    }
 
     fun skipNext() {
         if (!ensureDocumentBoundToCoordinator()) return

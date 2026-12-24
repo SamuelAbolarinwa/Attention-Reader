@@ -174,7 +174,10 @@ class NarrationCoordinator internal constructor(
     private val enableAndroidHooks: Boolean = true,
     private val onStartMediaService: (() -> Unit)? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val maxPausedRetainMs: Long = 10 * 60 * 1000L
+    private val maxPausedRetainMs: Long = 10 * 60 * 1000L,
+    val backgroundAudio: BackgroundAudioPort? = null,
+    private val sleepClockMs: () -> Long = { if (enableAndroidHooks) SystemClock.elapsedRealtime() else clockMs() },
+    private val sleepFadeDurationMs: Long = SleepTimerManager.DEFAULT_FADE_DURATION_MS
 ) {
     constructor(
         context: Context,
@@ -182,7 +185,8 @@ class NarrationCoordinator internal constructor(
         cacheManager: AudioCacheManager,
         playerEngine: AudioPlayerEngine,
         documentRepository: DocumentRepository,
-        preferences: ReaderPreferences
+        preferences: ReaderPreferences,
+        backgroundAudio: BackgroundAudioPort? = null
     ) : this(
         context = context,
         ttsEngine = ttsEngine,
@@ -207,7 +211,8 @@ class NarrationCoordinator internal constructor(
         ioDispatcher = Dispatchers.IO,
         cpuDispatcher = Dispatchers.Default,
         enableAndroidHooks = true,
-        onStartMediaService = null
+        onStartMediaService = null,
+        backgroundAudio = backgroundAudio
     )
 
     companion object {
@@ -246,6 +251,47 @@ class NarrationCoordinator internal constructor(
         private set
     @Volatile var lastPauseReason: PauseReason = PauseReason.EXPLICIT_USER
         private set
+    @Volatile var narrationVolume: Float = 1.0f
+        private set
+    @Volatile private var sleepFadeMultiplier: Float = 1.0f
+
+    val sleepTimer: SleepTimerManager = SleepTimerManager(
+        scope = workerScope,
+        clockMs = sleepClockMs,
+        fadeDurationMs = sleepFadeDurationMs,
+        onFadeChanged = { gain ->
+            sleepFadeMultiplier = gain.coerceIn(0f, 1f)
+            applyEffectiveVolumes()
+        },
+        onTimerExpired = { _ ->
+            workerScope.launch(cpuDispatcher) {
+                handleSleepTimerExpired()
+            }
+        }
+    )
+
+    private fun applyEffectiveVolumes() {
+        val effSpeech = (narrationVolume * sleepFadeMultiplier).coerceIn(0f, 1f)
+        audioOutput.setStreamVolume(activeSession?.sessionId ?: -1L, effSpeech)
+        backgroundAudio?.setFadeMultiplier(sleepFadeMultiplier)
+    }
+
+    fun setNarrationVolume(volume: Float) {
+        narrationVolume = volume.coerceIn(0.1f, 1.0f)
+        applyEffectiveVolumes()
+    }
+
+    fun setBackgroundSound(mode: BackgroundSoundMode, localUri: String? = null) {
+        backgroundAudio?.setMode(mode, localUri)
+    }
+
+    fun setBackgroundVolume(volume: Float) {
+        backgroundAudio?.setUserVolume(volume.coerceIn(0f, 1f))
+    }
+
+    private fun handleSleepTimerExpired() {
+        commandChannel.trySend(PlaybackCommand.Pause(PauseReason.SLEEP_TIMER, CommandSource.SYSTEM))
+    }
 
     // Diagnostics counters for testing & adb logcat verification
     val activeSessionId: Long get() = activeSession?.sessionId ?: -1L
@@ -703,12 +749,33 @@ class NarrationCoordinator internal constructor(
 
     private fun handlePause(reason: PauseReason, source: CommandSource) {
         lastPauseReason = reason
-        val alreadyNotPlaying = !_desiredPlayWhenReady.value &&
+        val isSleepExpiry = reason == PauseReason.SLEEP_TIMER
+        val alreadyNotPlaying = !isSleepExpiry && !_desiredPlayWhenReady.value &&
             (_playbackState.value is AudioPlaybackState.Paused ||
                 _playbackState.value is AudioPlaybackState.Idle ||
                 _playbackState.value is AudioPlaybackState.Stopped)
 
         _desiredPlayWhenReady.value = false
+        if (isSleepExpiry) {
+            seekDebounceJob?.cancel()
+            pendingSeekSegment = null
+            backgroundAudio?.onNarrationStopped()
+            val session = activeSession
+            val savedSeg = (session?.activeSegmentIndex?.get() ?: activeSegmentIndex)
+                .coerceIn(0, maxOf(0, segments.lastIndex))
+            activeSegmentIndex = savedSeg
+            if (currentDocumentId.isNotBlank() && segments.isNotEmpty()) {
+                saveAnchorFor(currentDocumentId, segments, savedSeg, session?.activeWordIndex?.get() ?: 0)
+                onPersistProgress(currentDocumentId, savedSeg, session?.activeWordIndex?.get() ?: 0, segments.size)
+            }
+            teardownActiveSession("sleep_timer_expired")
+            audioOutput.stopAll()
+            _isBuffering.value = false
+            _playbackState.value = AudioPlaybackState.Paused(savedSeg, _currentPositionMs.value, 0L)
+            diagLog("sleep_timer_expired seg=$savedSeg")
+            return
+        }
+        backgroundAudio?.onNarrationPaused()
         if (alreadyNotPlaying) {
             diagLog("pause_idempotent src=$source reason=$reason")
             return
@@ -765,6 +832,9 @@ class NarrationCoordinator internal constructor(
         }
 
         _desiredPlayWhenReady.value = true
+        sleepTimer.clearScreenSleepOverride()
+        applyEffectiveVolumes()
+        backgroundAudio?.onNarrationPlaying()
 
         // Attempt WARM RESUME if retained session matches doc, revision, isn't evicted, and isn't errored/completed
         val now = clockMs()
@@ -846,6 +916,7 @@ class NarrationCoordinator internal constructor(
         }
         teardownActiveSession("explicit_stop_$source")
         audioOutput.stopAll()
+        backgroundAudio?.onNarrationStopped()
         _isBuffering.value = false
         _bufferedDurationSec.value = 0f
         _currentPositionMs.value = 0L
@@ -975,6 +1046,7 @@ class NarrationCoordinator internal constructor(
         if (!isPreviewActive) {
             resumeDocAfterPreview = _desiredPlayWhenReady.value
             isPreviewActive = true
+            backgroundAudio?.onPreviewStarted()
             if (resumeDocAfterPreview) {
                 handlePause(PauseReason.EXPLICIT_USER, CommandSource.UI)
             }
@@ -986,6 +1058,7 @@ class NarrationCoordinator internal constructor(
             isPreviewActive = false
             val shouldResume = resumeDocAfterPreview
             resumeDocAfterPreview = false
+            backgroundAudio?.onPreviewEnded(shouldResume && segments.isNotEmpty())
             if (shouldResume && segments.isNotEmpty()) {
                 handleResume(CommandSource.UI)
             }
@@ -1030,6 +1103,9 @@ class NarrationCoordinator internal constructor(
         isPreviewActive = false
         resumeDocAfterPreview = false
         _desiredPlayWhenReady.value = true
+        sleepTimer.clearScreenSleepOverride()
+        applyEffectiveVolumes()
+        backgroundAudio?.onNarrationPlaying()
 
         val targetIndex = requestedIndex.coerceIn(0, snap.lastIndex)
         val seg = snap[targetIndex]
@@ -1273,6 +1349,8 @@ class NarrationCoordinator internal constructor(
         try {
             var segIdx = startIndex
             while (segIdx < session.segments.size && isCurrentOwner(session)) {
+                // Never synthesize past an active End-of-Chapter sleep timer boundary
+                if (sleepTimer.shouldBlockSegmentForChapterEnd(segIdx)) break
                 // Suspend cleanly (zero busy-waiting) when bounded look-ahead cap is full
                 if (!session.awaitBufferRoom()) break
                 if (!isCurrentOwner(session)) break
@@ -1429,6 +1507,8 @@ class NarrationCoordinator internal constructor(
                                 audioOutput.stopStream(session.sessionId)
                                 releaseWakeLockFor(session.sessionId)
                                 _isBuffering.value = false
+                                backgroundAudio?.onNarrationStopped()
+                                sleepTimer.onDocumentCompleted()
                                 _playbackState.value = AudioPlaybackState.Completed
                                 onPersistProgress(
                                     session.documentId,
@@ -1596,6 +1676,9 @@ class NarrationCoordinator internal constructor(
                     if (entry != null && isCurrentOwner(session) && session.isPlayingPermitted()) {
                         val prevSeg = session.activeSegmentIndex.get()
                         if (entry.segmentIndex != prevSeg) {
+                            if (sleepTimer.onAudibleSegmentBoundary(prevSeg, entry.segmentIndex)) {
+                                return
+                            }
                             session.activeSegmentIndex.set(entry.segmentIndex)
                             session.activeWordIndex.set(-1)
                             activeSegmentIndex = entry.segmentIndex

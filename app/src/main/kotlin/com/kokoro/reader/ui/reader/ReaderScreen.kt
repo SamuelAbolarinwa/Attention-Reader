@@ -1,5 +1,7 @@
 package com.kokoro.reader.ui.reader
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -77,13 +79,16 @@ import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kokoro.reader.audio.AudioPlaybackState
+import com.kokoro.reader.audio.BackgroundSoundMode
 import com.kokoro.reader.data.model.BlockType
 import com.kokoro.reader.data.model.DocumentType
 import com.kokoro.reader.ui.components.AudioControlsBar
+import com.kokoro.reader.ui.components.BackgroundSoundsSheet
 import com.kokoro.reader.ui.components.HighlightedSegment
 import com.kokoro.reader.ui.components.InAppWebView
 import com.kokoro.reader.ui.components.InlineDocumentImageBlock
 import com.kokoro.reader.ui.components.PdfOriginalView
+import com.kokoro.reader.ui.components.SleepTimerSheet
 import com.kokoro.reader.ui.components.VoiceSelectorSheet
 import com.kokoro.reader.ui.components.WebViewSessionHolder
 import kotlinx.coroutines.delay
@@ -103,6 +108,8 @@ fun ReaderScreen(
     val uiState by viewModel.uiState.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val playbackState by viewModel.playbackState.collectAsState()
+    val sleepTimerState by viewModel.sleepTimerState.collectAsState()
+    val bgAudioError by viewModel.backgroundAudioError.collectAsState()
     val isBuffering by viewModel.isBuffering.collectAsState()
     val bufferedDurationSec by viewModel.bufferedDurationSec.collectAsState()
 
@@ -111,6 +118,8 @@ fun ReaderScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showVoiceSheet by remember { mutableStateOf(false) }
+    var showSleepSheet by remember { mutableStateOf(false) }
+    var showBgSoundsSheet by remember { mutableStateOf(false) }
     var isPocketMode by remember { mutableStateOf(false) }
     var showSearchBar by remember { mutableStateOf(false) }
     var showContentsSheet by remember { mutableStateOf(false) }
@@ -119,13 +128,35 @@ fun ReaderScreen(
     val voiceSheetState = rememberModalBottomSheetState()
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    androidx.compose.runtime.DisposableEffect(settings.keepScreenOnReading) {
+    val localBgAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            viewModel.setBackgroundSoundMode(BackgroundSoundMode.LOCAL_FILE, uri.toString())
+        }
+    }
+
+    // Fresh intentional reader entry clears any prior sleep-timer screen-sleep override
+    androidx.compose.runtime.LaunchedEffect(uiState.document?.id) {
+        viewModel.clearScreenSleepOverride()
+    }
+
+    val effectiveKeepScreenOn = settings.keepScreenOnReading && !sleepTimerState.allowScreenSleepOverride
+    androidx.compose.runtime.DisposableEffect(effectiveKeepScreenOn) {
         val window = (context as? android.app.Activity)?.window
-        if (settings.keepScreenOnReading) {
+        if (effectiveKeepScreenOn) {
             window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose {
-            if (settings.keepScreenOnReading) {
+            if (effectiveKeepScreenOn) {
                 window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
@@ -782,7 +813,15 @@ fun ReaderScreen(
                     onAppearanceClicked = onNavigateToSettings,
                     onForceStartNow = { viewModel.forceStartNow() },
                     onCancelPrefill = { viewModel.cancelPrefill() },
-                    onPocketModeClicked = { isPocketMode = true }
+                    onPocketModeClicked = { isPocketMode = true },
+                    sleepTimerState = sleepTimerState,
+                    onSleepTimerClicked = { showSleepSheet = true },
+                    backgroundSoundMode = BackgroundSoundMode.fromId(settings.backgroundSoundMode),
+                    onBackgroundSoundsClicked = { showBgSoundsSheet = true },
+                    onBookmarkClicked = {
+                        viewModel.addBookmark()
+                        coroutineScope.launch { snackbarHostState.showSnackbar("Bookmark saved") }
+                    }
                 )
             }
 
@@ -795,6 +834,7 @@ fun ReaderScreen(
                     progressPercent = pct,
                     keepScreenOn = settings.keepScreenOnPocketMode,
                     dimDisplay = settings.dimPocketMode,
+                    allowScreenSleepOverride = sleepTimerState.allowScreenSleepOverride,
                     onUnlock = { isPocketMode = false }
                 )
             }
@@ -959,6 +999,37 @@ fun ReaderScreen(
                 showVoiceSheet = false
             },
             sheetState = voiceSheetState
+        )
+    }
+
+    if (showSleepSheet) {
+        SleepTimerSheet(
+            timerState = sleepTimerState,
+            hasCurrentChapter = viewModel.currentChapterEndSegment() != null,
+            fadeOutEnabled = settings.sleepFadeOutEnabled,
+            allowScreenSleep = settings.sleepAllowScreenSleep,
+            onSelectMinutes = { viewModel.startSleepTimerMinutes(it) },
+            onSelectEndOfChapter = { viewModel.startSleepTimerEndOfChapter() },
+            onSelectEndOfDocument = { viewModel.startSleepTimerEndOfDocument() },
+            onExtend5Minutes = { viewModel.extendSleepTimer5Minutes() },
+            onCancelTimer = { viewModel.cancelSleepTimer() },
+            onToggleFadeOut = { viewModel.setSleepFadeOut(it) },
+            onToggleAllowScreenSleep = { viewModel.setSleepAllowScreenSleep(it) },
+            onDismiss = { showSleepSheet = false }
+        )
+    }
+
+    if (showBgSoundsSheet) {
+        BackgroundSoundsSheet(
+            selectedMode = BackgroundSoundMode.fromId(settings.backgroundSoundMode),
+            narrationVolume = settings.narrationVolume,
+            backgroundVolume = settings.backgroundVolume,
+            errorMessage = bgAudioError,
+            onSelectMode = { viewModel.setBackgroundSoundMode(it) },
+            onPickLocalAudio = { localBgAudioLauncher.launch(arrayOf("audio/*")) },
+            onNarrationVolumeChange = { viewModel.setNarrationVolume(it) },
+            onBackgroundVolumeChange = { viewModel.setBackgroundVolume(it) },
+            onDismiss = { showBgSoundsSheet = false }
         )
     }
 }

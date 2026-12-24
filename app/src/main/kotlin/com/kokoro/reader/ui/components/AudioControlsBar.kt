@@ -12,23 +12,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -51,15 +50,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kokoro.reader.audio.AudioPlaybackState
+import com.kokoro.reader.audio.BackgroundSoundMode
+import com.kokoro.reader.audio.SleepTimerState
 import com.kokoro.reader.data.model.KokoroVoice
 import kotlin.math.ceil
 
@@ -72,8 +71,8 @@ fun AudioControlsBar(
     progress: Float,
     totalWords: Int = 0,
     onPlayPauseClicked: () -> Unit,
-    onPreviousClicked: () -> Unit,
-    onNextClicked: () -> Unit,
+    onPreviousClicked: () -> Unit = {},
+    onNextClicked: () -> Unit = {},
     onSeekToFraction: (Float) -> Unit = {},
     onSpeedChanged: (Float) -> Unit,
     onVoiceSelectClicked: () -> Unit,
@@ -84,53 +83,46 @@ fun AudioControlsBar(
     onSeekForward15Clicked: () -> Unit = {},
     onForceStartNow: () -> Unit = {},
     onCancelPrefill: () -> Unit = {},
-    onPocketModeClicked: () -> Unit = {}
+    onPocketModeClicked: () -> Unit = {},
+    sleepTimerState: SleepTimerState = SleepTimerState(),
+    onSleepTimerClicked: () -> Unit = {},
+    backgroundSoundMode: BackgroundSoundMode = BackgroundSoundMode.OFF,
+    onBackgroundSoundsClicked: () -> Unit = {},
+    onBookmarkClicked: () -> Unit = {}
 ) {
     var showSpeedMenu by remember { mutableStateOf(false) }
-    var showMoreMenu by remember { mutableStateOf(false) }
     var isDraggingSlider by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(progress) }
     val speedPresets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
 
-    val dockBg = MaterialTheme.colorScheme.surface
+    val dockBg = MaterialTheme.colorScheme.background
     val effectiveProgress = if (isDraggingSlider) dragFraction else progress.coerceIn(0f, 1f)
-    val percentInt = (effectiveProgress * 100).toInt().coerceIn(0, 100)
 
     val wpm = (155f * currentSpeed.coerceAtLeast(0.5f))
     val totalMins = ceil(totalWords / wpm).toInt().coerceAtLeast(1)
     val elapsedMins = (totalMins * effectiveProgress).toInt()
     val remainingMins = (totalMins - elapsedMins).coerceAtLeast(0)
 
-    Column(
-        modifier = modifier.fillMaxWidth()
-    ) {
+    Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(
             thickness = 1.dp,
-            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
+            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f)
         )
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(dockBg)
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(horizontal = 20.dp, vertical = 6.dp)
         ) {
-            // Loading / Preparing / Buffering / Error status banner
+            // Compact status banner only during loading/preparing/buffering/error
             val showBanner = playbackState is AudioPlaybackState.LoadingModel ||
                 playbackState is AudioPlaybackState.Preparing ||
                 playbackState is AudioPlaybackState.Buffering ||
                 playbackState is AudioPlaybackState.Error
 
-            AnimatedVisibility(
-                visible = showBanner,
-                enter = fadeIn(),
-                exit = fadeOut()
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 4.dp)
-                ) {
+            AnimatedVisibility(visible = showBanner, enter = fadeIn(), exit = fadeOut()) {
+                Column(modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
                     val statusMsg = when (playbackState) {
                         is AudioPlaybackState.LoadingModel -> playbackState.message
                         is AudioPlaybackState.Preparing -> playbackState.message
@@ -149,7 +141,7 @@ fun AudioControlsBar(
                             color = if (playbackState is AudioPlaybackState.Error) {
                                 MaterialTheme.colorScheme.error
                             } else {
-                                MaterialTheme.colorScheme.primary
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -163,19 +155,16 @@ fun AudioControlsBar(
                         }
                     }
                     if (playbackState !is AudioPlaybackState.Error) {
-                        Spacer(modifier = Modifier.height(3.dp))
                         LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp),
-                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.fillMaxWidth().height(2.dp),
+                            color = MaterialTheme.colorScheme.onBackground,
                             trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
                         )
                     }
                 }
             }
 
-            // Elapsed & Remaining time only (no redundant percentage/word-count clutter)
+            // Elapsed & Remaining time
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -193,7 +182,7 @@ fun AudioControlsBar(
                 )
             }
 
-            // Draggable Seek Slider
+            // Thin neutral seek bar
             Slider(
                 value = effectiveProgress,
                 onValueChange = {
@@ -205,37 +194,56 @@ fun AudioControlsBar(
                     onSeekToFraction(dragFraction)
                 },
                 colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
+                    thumbColor = MaterialTheme.colorScheme.onBackground,
                     activeTrackColor = MaterialTheme.colorScheme.onBackground,
                     inactiveTrackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(28.dp)
+                    .height(24.dp)
             )
 
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(2.dp))
 
-            // Primary Transport Row: Voice, -15s, Play/Pause, +15s, Speed/More
+            // Primary Transport Row: Sleep timer, -15s, Play/Pause, +15s, Speed
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Voice selector
-                IconButton(
-                    onClick = onVoiceSelectClicked,
-                    modifier = Modifier.size(48.dp)
+                // Sleep timer (moon icon + compact remaining badge when active)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { onSleepTimerClicked() }
+                        .semantics {
+                            contentDescription = if (sleepTimerState.isActive) {
+                                "Sleep timer ${sleepTimerState.formattedRemaining()}"
+                            } else "Sleep timer"
+                        }
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.GraphicEq,
-                        contentDescription = "Select narrator (${currentVoice.name})",
-                        tint = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Default.Bedtime,
+                            contentDescription = null,
+                            tint = if (sleepTimerState.isActive) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        if (sleepTimerState.isActive) {
+                            Text(
+                                text = sleepTimerState.formattedRemaining(),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
 
-                // Rewind 15s (actual 15 glyph, 48dp target)
+                // Rewind 15s
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -254,13 +262,13 @@ fun AudioControlsBar(
                         Text(
                             text = "-15",
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                // High-contrast monochromatic central Play/Pause button
+                // Prominent neutral Play/Pause
                 Surface(
                     onClick = onPlayPauseClicked,
                     shape = CircleShape,
@@ -290,7 +298,7 @@ fun AudioControlsBar(
                     }
                 }
 
-                // Forward 15s (actual 15 glyph, 48dp target)
+                // Forward 15s
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -309,42 +317,29 @@ fun AudioControlsBar(
                         Text(
                             text = "+15",
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                // Speed / Secondary Controls Menu
+                // Playback speed
                 Box {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(width = 48.dp, height = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showSpeedMenu = true }
+                            .semantics { contentDescription = "Playback speed ${currentSpeed}x" }
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { showSpeedMenu = true }
-                                .padding(horizontal = 8.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = "${currentSpeed}x",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
-                        IconButton(
-                            onClick = { showMoreMenu = true },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MoreHoriz,
-                                contentDescription = "More playback controls",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        Text(
+                            text = "${currentSpeed}x",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
                     }
-
                     DropdownMenu(
                         expanded = showSpeedMenu,
                         onDismissRequest = { showSpeedMenu = false }
@@ -359,44 +354,71 @@ fun AudioControlsBar(
                             )
                         }
                     }
+                }
+            }
 
-                    DropdownMenu(
-                        expanded = showMoreMenu,
-                        onDismissRequest = { showMoreMenu = false }
+            // Secondary Row: Background sounds, tappable narrator pill, Bookmark
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBackgroundSoundsClicked,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = "Background sounds",
+                        tint = if (backgroundSoundMode != BackgroundSoundMode.OFF) {
+                            MaterialTheme.colorScheme.onBackground
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                // Subtle directly tappable narrator selector displaying actual voice name
+                Surface(
+                    onClick = onVoiceSelectClicked,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.widthIn(max = 220.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Previous sentence") },
-                            leadingIcon = { Icon(Icons.Default.SkipPrevious, contentDescription = null) },
-                            onClick = {
-                                onPreviousClicked()
-                                showMoreMenu = false
-                            }
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
                         )
-                        DropdownMenuItem(
-                            text = { Text("Next sentence") },
-                            leadingIcon = { Icon(Icons.Default.SkipNext, contentDescription = null) },
-                            onClick = {
-                                onNextClicked()
-                                showMoreMenu = false
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Pocket Mode") },
-                            leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
-                            onClick = {
-                                showMoreMenu = false
-                                onPocketModeClicked()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Reading appearance") },
-                            leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null) },
-                            onClick = {
-                                onAppearanceClicked()
-                                showMoreMenu = false
-                            }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = currentVoice.name,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+
+                IconButton(
+                    onClick = onBookmarkClicked,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BookmarkBorder,
+                        contentDescription = "Save bookmark",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }

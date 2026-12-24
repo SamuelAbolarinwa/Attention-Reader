@@ -59,7 +59,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kokoro.reader.data.model.KokoroVoice
 import com.kokoro.reader.tts.EngineMetadata
+import com.kokoro.reader.ui.components.READING_FONT_OPTIONS
+import com.kokoro.reader.ui.components.normalizeFontId
 import com.kokoro.reader.ui.components.resolveFontFamily
+import com.kokoro.reader.ui.components.resolveFontLabel
 import com.kokoro.reader.ui.theme.getHighlightColor
 import com.kokoro.reader.ui.theme.getWordHighlightColor
 import kotlinx.coroutines.launch
@@ -139,7 +142,7 @@ fun SettingsScreen(
             )
             SettingsNavRow(
                 title = "Reading appearance",
-                value = "${settings.fontFamily.lowercase().replaceFirstChar { it.uppercase() }} • ${settings.fontSizeSp.toInt()}pt",
+                value = "${resolveFontLabel(settings.fontFamily)} • ${settings.fontSizeSp.toInt()}pt",
                 onClick = { showAppearanceSheet = true }
             )
             SettingsNavRow(
@@ -309,23 +312,30 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(14.dp))
                 Text("Typeface", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf("SANS" to "Sans", "SERIF" to "Serif", "MONO" to "Mono").forEach { (id, label) ->
-                        val selected = settings.fontFamily.equals(id, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable { viewModel.updateFontFamily(id) }
-                                .padding(vertical = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-                            )
+                val activeFontId = normalizeFontId(settings.fontFamily)
+                READING_FONT_OPTIONS.chunked(2).forEach { pair ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    ) {
+                        pair.forEach { option ->
+                            val selected = activeFontId == option.id
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable { viewModel.updateFontFamily(option.id) }
+                                    .padding(vertical = 10.dp, horizontal = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = option.label,
+                                    fontFamily = resolveFontFamily(option.id),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (selected) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
                         }
                     }
                 }
@@ -570,7 +580,9 @@ fun SettingsScreen(
                         "• AndroidX Media3, Room, Jetpack Compose, WorkManager (Apache 2.0)\n" +
                         "• PdfBox-Android & ONNX Runtime (Apache 2.0 / MIT)\n" +
                         "• Google ML Kit Text Recognition (on-device Latin OCR)\n" +
-                        "• Java Native Access / JNA (LGPL 2.1 / Apache 2.0)",
+                        "• Java Native Access / JNA (LGPL 2.1 / Apache 2.0)\n" +
+                        "• Reading Fonts: Roboto (Apache 2.0); Literata, Source Serif 4, Atkinson Hyperlegible, JetBrains Mono (SIL OFL 1.1)\n" +
+                        "• Background Ambience: procedurally synthesized locally (no bundled recordings)",
                     style = MaterialTheme.typography.bodySmall
                 )
             },

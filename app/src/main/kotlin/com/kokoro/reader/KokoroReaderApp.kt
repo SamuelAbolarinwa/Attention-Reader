@@ -4,6 +4,8 @@ import android.app.Application
 import android.util.Log
 import com.kokoro.reader.audio.AudioPlayerEngine
 import com.kokoro.reader.audio.AudioProgressiveQueue
+import com.kokoro.reader.audio.BackgroundAudioManager
+import com.kokoro.reader.audio.BackgroundSoundMode
 import com.kokoro.reader.audio.NarrationCoordinator
 import com.kokoro.reader.data.cache.AudioCacheManager
 import com.kokoro.reader.data.db.AppDatabase
@@ -48,6 +50,9 @@ class KokoroReaderApp : Application() {
     lateinit var playerEngine: AudioPlayerEngine
         private set
 
+    lateinit var backgroundAudioManager: BackgroundAudioManager
+        private set
+
     lateinit var narrationCoordinator: NarrationCoordinator
         private set
 
@@ -72,8 +77,24 @@ class KokoroReaderApp : Application() {
         modelManager = KokoroModelManager(this)
         ttsEngine = PhononBackend(this)
         playerEngine = AudioPlayerEngine(this)
-        narrationCoordinator = NarrationCoordinator(this, ttsEngine, cacheManager, playerEngine, documentRepository, preferences)
+        backgroundAudioManager = BackgroundAudioManager(this)
+        narrationCoordinator = NarrationCoordinator(this, ttsEngine, cacheManager, playerEngine, documentRepository, preferences, backgroundAudioManager)
         progressiveQueue = AudioProgressiveQueue(this, ttsEngine, cacheManager, playerEngine)
+
+        // Hydrate persisted sleep-timer & background sound defaults without blocking startup
+        appScope.launch(Dispatchers.IO) {
+            try {
+                val s = preferences.settingsFlow.first()
+                narrationCoordinator.sleepTimer.fadeOutEnabled = s.sleepFadeOutEnabled
+                narrationCoordinator.sleepTimer.allowScreenSleepOnExpire = s.sleepAllowScreenSleep
+                narrationCoordinator.setNarrationVolume(s.narrationVolume)
+                narrationCoordinator.setBackgroundVolume(s.backgroundVolume)
+                narrationCoordinator.setBackgroundSound(
+                    BackgroundSoundMode.fromId(s.backgroundSoundMode),
+                    s.backgroundLocalUri
+                )
+            } catch (_: Exception) {}
+        }
 
         // Warm up model early if already installed
         appScope.launch {

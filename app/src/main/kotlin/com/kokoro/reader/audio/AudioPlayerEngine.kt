@@ -63,6 +63,8 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
     private var streamSessionId: Long = -1L
     @Volatile
     private var streamPaused: Boolean = false
+    @Volatile private var streamVolume: Float = 1.0f
+    @Volatile private var isDucked: Boolean = false
     private val streamLock = Any()
 
     private var isNoisyReceiverRegistered = false
@@ -441,16 +443,18 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
                 onAudioFocusPaused?.invoke(PauseReason.FOCUS_LOSS_TRANSIENT)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                runCatching { audioTrack?.setVolume(0.3f) }
+                isDucked = true
+                runCatching { audioTrack?.setVolume(0.3f * streamVolume) }
                 synchronized(streamLock) {
-                    runCatching { streamTrack?.setVolume(0.3f) }
+                    runCatching { streamTrack?.setVolume(0.3f * streamVolume) }
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 synchronized(focusLock) { hasAudioFocus = true }
-                runCatching { audioTrack?.setVolume(1.0f) }
+                isDucked = false
+                runCatching { audioTrack?.setVolume(streamVolume) }
                 synchronized(streamLock) {
-                    runCatching { streamTrack?.setVolume(1.0f) }
+                    runCatching { streamTrack?.setVolume(streamVolume) }
                 }
                 // Never auto-resume after an explicit user pause or headphone disconnect
             }
@@ -524,7 +528,7 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
                     return@synchronized false
                 }
 
-                created.setVolume(1.0f)
+                created.setVolume(if (isDucked) 0.3f * streamVolume else streamVolume)
                 created.play()
                 if (playbackSpeed != 1.0f || playbackPitchRatio != 1.0f) {
                     applySpeedToTrack(created, playbackSpeed)
@@ -655,7 +659,7 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
             val track = streamTrack ?: return@synchronized false
             if (track.state != AudioTrack.STATE_INITIALIZED) return@synchronized false
             try {
-                track.setVolume(1.0f)
+                track.setVolume(if (isDucked) 0.3f * streamVolume else streamVolume)
                 if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     track.play()
                 }
@@ -680,6 +684,18 @@ class AudioPlayerEngine(private val context: Context) : AudioOutputPort {
     }
 
     fun resumeStream(): Boolean = resumeStream(synchronized(streamLock) { streamSessionId })
+
+    override fun setStreamVolume(sessionId: Long, volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        streamVolume = clamped
+        val effective = if (isDucked) 0.3f * clamped else clamped
+        synchronized(streamLock) {
+            if (sessionId == streamSessionId || sessionId == -1L) {
+                runCatching { streamTrack?.setVolume(effective) }
+            }
+        }
+        runCatching { audioTrack?.setVolume(effective) }
+    }
 
     override fun setStreamSpeed(sessionId: Long, speed: Float) {
         playbackSpeed = speed.coerceIn(0.5f, 2.5f)
